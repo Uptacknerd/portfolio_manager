@@ -6,6 +6,7 @@ from .views import (
     BrokerAccountManageView,
     SyncJobProgressView,
     SyncJobStatusView,
+    SyncJobHistoryView,
     BrokerTransactionSyncView,
     FullBrokerTransactionSyncView,
     AllTransactionsView,
@@ -54,6 +55,11 @@ urlpatterns = [
         'trading-accounts/<int:pk>/delete/',
         TradingAccountDeleteView.as_view(),
         name='account_delete'
+    ),
+    path(
+        'sync-jobs/',
+        SyncJobHistoryView.as_view(),
+        name='sync_job_history',
     ),
     path(
         'sync-jobs/<int:pk>/',
