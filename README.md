@@ -111,7 +111,10 @@ Ordre de résolution de la clé de chiffrement :
 Variables d'environnement associées :
 
 - `PORTFOLIO_KEY_FILE` : chemin personnalisé du fichier de clé ;
-- `DJANGO_SECRET_KEY` : force une clé de signature Django indépendante.
+- `DJANGO_SECRET_KEY` : force une clé de signature Django indépendante ;
+- `DJANGO_DEBUG` : `1` par défaut (développement) ; mettre `0` en production ;
+- `DJANGO_ALLOWED_HOSTS` : liste hôte(s) séparée(s) par des virgules
+  (`*` par défaut, à restreindre en production, ex. `mon-domaine.fr,www.mon-domaine.fr`).
 
 ### Migration des données existantes
 
@@ -122,9 +125,11 @@ Après la mise en place de la clé maîtresse (ou après rotation de
 python manage.py reencrypt_secrets
 ```
 
-La commande décrypte chaque valeur avec les clés connues (clé active, puis
-clés héritées dérivées de `SECRET_KEY`) et la rechiffre avec la clé active.
-Les valeurs indécryptables sont signalées et laissées intactes.
+La commande décrypte chaque valeur avec la clé maîtresse active et la
+rechiffre avec cette même clé. Les valeurs indécryptables (chiffrées avec une
+ancienne clé perdue ou tournée) sont signalées et laissées intactes : il n'y a
+**aucun fallback vers d'anciennes clés** — seule la clé maîtresse active
+déchiffre les valeurs stockées.
 
 ### Clé de chiffrement des identifiants broker (déploiements gérés)
 
@@ -256,7 +261,8 @@ Puis accédez à [http://localhost:8000/login/](http://localhost:8000/login/)
 - La base de données SQLite (`db.sqlite3`) est créée automatiquement
 - Les migrations Django sont appliquées automatiquement
 - Tous les utilisateurs créés sont des administrateurs par défaut
-- Pour la production, activez `DEBUG = False` dans settings.py
+- Pour la production, définissez `DJANGO_DEBUG=0` et restreignez
+  `DJANGO_ALLOWED_HOSTS` (voir « Déploiement sécurisé » ci-dessus)
 
 ## ⚙️ Dépendances
 
