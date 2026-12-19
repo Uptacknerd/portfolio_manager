@@ -909,6 +909,45 @@ class SyncJobProgressView(LoginRequiredMixin, View):
             ])
 
 
+class SyncJobHistoryView(LoginRequiredMixin, ListView):
+    """Historique des jobs de synchronisation de tous les comptes."""
+
+    model = TradingAccountSyncJob
+    template_name = 'trading_accounts/sync_job_history.html'
+    context_object_name = 'jobs'
+    paginate_by = 50
+    login_url = 'login'
+
+    def get_queryset(self):
+        queryset = TradingAccountSyncJob.objects.filter(
+            account__user=self.request.user
+        ).select_related('account')
+        self.status_filter = self.request.GET.get('status', '').strip()
+        self.account_filter = self.request.GET.get('account_id', '').strip()
+        valid_statuses = {choice[0] for choice in TradingAccountSyncJob.Status.choices}
+        if self.status_filter in valid_statuses:
+            queryset = queryset.filter(status=self.status_filter)
+        else:
+            self.status_filter = ''
+        if self.account_filter.isdigit():
+            queryset = queryset.filter(account_id=self.account_filter)
+        else:
+            self.account_filter = ''
+        return queryset
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context['page_title'] = 'Historique des jobs de synchronisation'
+        context['status_filter'] = getattr(self, 'status_filter', '')
+        context['account_filter'] = getattr(self, 'account_filter', '')
+        context['filter_accounts'] = self.request.user.trading_accounts.all().order_by('name')
+        context['job_statuses'] = TradingAccountSyncJob.Status.choices
+        query = self.request.GET.copy()
+        query.pop('page', None)
+        context['pagination_query'] = query.urlencode()
+        return context
+
+
 class SyncJobStatusView(LoginRequiredMixin, View):
     """JSON polling endpoint; never returns secrets or challenge answers."""
 

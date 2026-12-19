@@ -2228,6 +2228,74 @@ class SyncJobProgressViewTests(TestCase):
 
 
 @modify_settings(MIDDLEWARE={"remove": "accounts.middleware.SetupWizardMiddleware"})
+class SyncJobHistoryViewTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user("sync-history", password="password")
+        self.other_user = User.objects.create_user("sync-history-other", password="password")
+        self.account = TradingAccount.objects.create(
+            user=self.user,
+            name="Degiro",
+            platform="DEGIRO",
+        )
+        self.other_account = TradingAccount.objects.create(
+            user=self.other_user,
+            name="Compte tiers",
+            platform="DEGIRO",
+        )
+        self.client.force_login(self.user)
+
+    def test_history_page_lists_only_the_users_jobs(self):
+        TradingAccountSyncJob.objects.create(
+            account=self.account,
+            kind=TradingAccountSyncJob.Kind.POSITIONS,
+            status=TradingAccountSyncJob.Status.SUCCEEDED,
+            progress_percent=100,
+        )
+        TradingAccountSyncJob.objects.create(
+            account=self.other_account,
+            kind=TradingAccountSyncJob.Kind.POSITIONS,
+            status=TradingAccountSyncJob.Status.FAILED,
+        )
+
+        response = self.client.get(reverse("trading_accounts:sync_job_history"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Degiro")
+        self.assertContains(response, "Terminée")
+        self.assertNotContains(response, "Compte tiers")
+        self.assertTemplateUsed(response, "trading_accounts/sync_job_history.html")
+
+    def test_history_page_filters_by_status(self):
+        TradingAccountSyncJob.objects.create(
+            account=self.account,
+            kind=TradingAccountSyncJob.Kind.POSITIONS,
+            status=TradingAccountSyncJob.Status.SUCCEEDED,
+        )
+        TradingAccountSyncJob.objects.create(
+            account=self.account,
+            kind=TradingAccountSyncJob.Kind.TRANSACTIONS_FULL,
+            status=TradingAccountSyncJob.Status.FAILED,
+            error_message="Connexion refusée",
+        )
+
+        response = self.client.get(
+            reverse("trading_accounts:sync_job_history"), {"status": "failed"}
+        )
+
+        self.assertEqual(response.status_code, 200)
+        jobs = list(response.context["jobs"])
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].status, TradingAccountSyncJob.Status.FAILED)
+        self.assertContains(response, "Connexion refusée")
+
+    def test_history_page_requires_login(self):
+        self.client.logout()
+        response = self.client.get(reverse("trading_accounts:sync_job_history"))
+        self.assertEqual(response.status_code, 302)
+        self.assertIn(reverse("login"), response.url)
+
+
+@modify_settings(MIDDLEWARE={"remove": "accounts.middleware.SetupWizardMiddleware"})
 class BrokerTransactionSyncViewTests(TestCase):
     def setUp(self):
         self.user = User.objects.create_user("transaction-sync-view", password="password")
