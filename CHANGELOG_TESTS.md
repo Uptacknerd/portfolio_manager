@@ -1,5 +1,10 @@
 # CHANGELOG - Bug Fix and Complete Tests
 
+> The sections below dated 2026-07-08 are a historical record of the initial
+> bug fix. Some artifacts mentioned there (`pytest.ini`, `requirements.txt`)
+> no longer exist: the pytest configuration now lives in `pyproject.toml` and
+> dependencies are declared there as well. See the latest entry at the bottom.
+
 ## 🔧 Changes Made
 
 ### 1. Fix for the `RelatedObjectDoesNotExist` Bug
@@ -161,14 +166,13 @@ pytest-cov==4.1.0
 
 ### Run the tests
 ```bash
-cd /home/thierry/Projets/01\ portfolio_manager
-source venv/bin/activate
-python -m pytest trading_accounts/tests.py -v
+uv run python manage.py test trading_accounts
 ```
 
 ### Coverage report
 ```bash
-python -m pytest trading_accounts/tests.py --cov=trading_accounts --cov-report=html
+uv run --with pytest --with pytest-django --with pytest-cov \
+  python -m pytest trading_accounts/tests.py --cov=trading_accounts --cov-report=html
 # See htmlcov/index.html
 ```
 
@@ -176,7 +180,7 @@ python -m pytest trading_accounts/tests.py --cov=trading_accounts --cov-report=h
 ```bash
 python manage.py runserver
 # http://localhost:8000/admin/
-# Login: admin / admin
+# Log in with the account created by the /setup/ wizard
 # Create a new trading account → Works! ✅
 ```
 
@@ -218,10 +222,21 @@ constraints, admin behaviors, cross-user access, and initialization scripts.
 
 - 47 tests pass.
 - 94% coverage of production code measured across the apps and scripts.
-- Tests and migrations are excluded from the calculation by `.coveragerc`.
 - Command: `python -m pytest -q`
 - Coverage: `python -m pytest --cov=accounts --cov=trading_accounts --cov=setup_admin --cov=setup_platforms --cov-report=term-missing`
 
 The detailed report and Django checks are documented in
-`TESTS_REPORT.md`. Django still reports a pre-existing warning for the
-`TradingAccountDeleteView.delete()` method; see the report for details.
+`TESTS_REPORT.md`.
+
+## Test suite update — 2026-12-19
+
+The suite has been extended again to cover the first-launch setup wizard,
+the master key manager, the single-page account management view, broker
+login challenges (2FA, SMS, in-app, captcha), eToro integration, cash
+movement classification and the sync worker.
+
+- 170 tests pass with Django 5.2.20 and Python 3.14.
+- `manage.py check` and `makemigrations --check --dry-run` report no issues.
+- Command: `uv run python manage.py test`
+
+The detailed report is documented in `TESTS_REPORT.md`.
