@@ -801,6 +801,9 @@ class SyncJobProgressView(LoginRequiredMixin, View):
         return render(request, 'trading_accounts/sync_progress.html', {
             'job': job,
             'status_url': reverse_lazy('trading_accounts:sync_job_status', args=[job.pk]),
+            # Le retour depuis l'historique des jobs doit pointer vers la liste,
+            # pas vers la page d'où le job a été lancé.
+            'return_url': reverse_lazy('trading_accounts:sync_job_history'),
             'challenge_methods': [job.challenge_method] if job.challenge_method else [],
             'stages': [
                 {'code': code, 'label': label}
