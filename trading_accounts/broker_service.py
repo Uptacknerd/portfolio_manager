@@ -19,8 +19,10 @@ from typing import Any
 
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
+from django.db import transaction
 from django.db.models import Max
 from cryptography.fernet import InvalidToken
+import httpx
 
 from degiro_api import DegiroClient
 from degiro_api.cash_classification import CashMovementKind, classify_cash_movement
@@ -463,6 +465,7 @@ def _build_client(account: TradingAccount) -> DegiroClient:
     return DegiroClient(
         device_id=device_id,
         user_tokens=user_tokens,
+        timeout=60.0,
     )
 
 
@@ -736,6 +739,25 @@ def _clear_session(account: TradingAccount) -> None:
     account.save(update_fields=["_session_token", "session_expires_at", "updated_at"])
 
 
+def _network_error_message(error: httpx.HTTPError) -> str:
+    """Build a readable French message for a network failure.
+
+    httpx exceptions often stringify to an empty string (e.g. timeouts),
+    which used to leave the sync UI with no explanation at all.
+    """
+    detail = str(error).strip()
+    if isinstance(error, httpx.TimeoutException):
+        return "Erreur réseau : le broker Degiro n’a pas répondu dans les temps. Réessayez."
+    if isinstance(error, httpx.ConnectError):
+        return "Erreur réseau : impossible de joindre le broker Degiro. Vérifiez votre connexion."
+    if detail:
+        return f"Erreur réseau : {detail}"
+    return (
+        "Erreur réseau : la connexion au broker Degiro a échoué. "
+        "Vérifiez votre connexion et réessayez."
+    )
+
+
 def _fetch_with_auto_login(
     account: TradingAccount,
     fetch,
@@ -818,6 +840,14 @@ def sync_positions(
         return SyncResult(
             success=False,
             error_message=f"Erreur Degiro: {e}",
+        )
+    except httpx.HTTPError as e:
+        # Network failures are not DegiroError; report them readably instead
+        # of letting an empty message reach the UI.
+        logger.exception("Degiro network error during positions sync")
+        return SyncResult(
+            success=False,
+            error_message=_network_error_message(e),
         )
 
     if isinstance(positions, LoginResult):
@@ -912,6 +942,14 @@ def sync_transactions(
         return TransactionSyncResult(
             success=False,
             error_message=f"Erreur Degiro: {exc}",
+        )
+    except httpx.HTTPError as exc:
+        # Network failures are not DegiroError; report them readably instead
+        # of letting an empty message reach the UI.
+        logger.exception("Degiro network error during transaction sync")
+        return TransactionSyncResult(
+            success=False,
+            error_message=_network_error_message(exc),
         )
 
     if isinstance(fetch_result, LoginResult):
@@ -1094,7 +1132,14 @@ def _sync_etoro_transactions(
         return TransactionSyncResult(success=False, error_message=f"Erreur eToro: {exc}")
 
     synced_count = _persist_etoro_transactions(
-        portfolio, transactions, progress_callback=progress_callback
+        portfolio,
+        transactions,
+        progress_callback=(
+            lambda percent, processed, total: progress_callback(
+                "transactions", percent, processed, total
+            )
+            if progress_callback else None
+        ),
     )
     return TransactionSyncResult(success=True, transactions_synced=synced_count)
 
@@ -1210,77 +1255,104 @@ def _persist_transactions(
     dated_transactions.sort(key=lambda pair: pair[0])
     total = len(dated_transactions)
     last_percent = -1
+    # SQLite serializes writers: committing in bounded batches keeps write
+    # locks short so the UI polling job status never hits "database is locked".
+    batch: list[tuple[Any, Any]] = []
     for transaction_index, (timestamp, transaction) in enumerate(dated_transactions, start=1):
+        batch.append((timestamp, transaction))
+        if len(batch) >= _PERSIST_BATCH_SIZE:
+            synced_count += _commit_transaction_batch(portfolio, batch, base_currency)
+            batch = []
         if timezone.is_naive(timestamp):
             timestamp = timezone.make_aware(timestamp)
-        product = transaction.product
-        transaction_kind = getattr(transaction, 'kind', None)
-        transaction_kind = getattr(transaction_kind, 'value', transaction_kind)
-        transaction_type_id = getattr(transaction, 'transaction_type_id', None)
-        if transaction_kind:
-            kind_text = str(transaction_kind).lower()
-            if 'dividend' in kind_text:
-                kind = TradingTransaction.Kind.DIVIDEND
-            elif 'cashin' in kind_text or 'cash_in' in kind_text or 'cash-in' in kind_text:
-                kind = TradingTransaction.Kind.CASHIN
-            elif 'cashout' in kind_text or 'cash_out' in kind_text or 'cash-out' in kind_text:
-                kind = TradingTransaction.Kind.CASHOUT
-            elif 'transfer' in kind_text:
-                amount = getattr(transaction, 'total_in_base_currency', 0) or 0
-                kind = TradingTransaction.Kind.CASHIN if float(amount) >= 0 else TradingTransaction.Kind.CASHOUT
-            else:
-                kind = TradingTransaction.Kind.OTHER
-        elif transaction_type_id in (100, 107, 114):
-            kind = TradingTransaction.Kind.DIVIDEND
-        elif transaction_type_id is not None and 200 <= transaction_type_id <= 299:
-            amount = getattr(transaction, 'total_in_base_currency', 0) or 0
-            kind = TradingTransaction.Kind.CASHIN if float(amount) >= 0 else TradingTransaction.Kind.CASHOUT
-        elif transaction.is_buy:
-            kind = TradingTransaction.Kind.BUY
-        elif transaction.is_sell:
-            kind = TradingTransaction.Kind.SELL
-        else:
-            kind = TradingTransaction.Kind.OTHER
-        defaults = {
-            'timestamp': timestamp,
-            'broker_instrument_id': str(transaction.product_id or ''),
-            'side': (
-                TradingTransaction.Side.BUY if transaction.is_buy
-                else TradingTransaction.Side.SELL if transaction.is_sell
-                else TradingTransaction.Side.OTHER
-            ),
-            'kind': kind,
-            'quantity': Decimal(str(transaction.quantity)),
-            'price': Decimal(str(transaction.price)),
-            'currency': getattr(product, 'currency', '') or base_currency,
-            'currency_exchange_fee': (
-                Decimal(str(transaction.auto_fx_fee_in_base_currency))
-                if transaction.auto_fx_fee_in_base_currency else None
-            ),
-            'exchange_rate': (
-                Decimal(str(transaction.fx_rate)) if transaction.fx_rate else None
-            ),
-            'broker_transaction_fee': (
-                Decimal(str(transaction.fee_in_base_currency))
-                if transaction.fee_in_base_currency else None
-            ),
-            'broker_transaction_fee_currency': base_currency,
-        }
-        transaction_id = str(transaction.id) if transaction.id else None
-        if transaction_id is None:
-            TradingTransaction.objects.create(portfolio=portfolio, **defaults)
-        else:
-            TradingTransaction.objects.update_or_create(
-                portfolio=portfolio,
-                broker_transaction_id=transaction_id,
-                defaults=defaults,
-            )
-        synced_count += 1
         if progress_callback and total:
             percent = int(transaction_index * 100 / total)
             if percent != last_percent or transaction_index == total:
                 progress_callback(percent, transaction_index, total)
                 last_percent = percent
+    if batch:
+        synced_count += _commit_transaction_batch(portfolio, batch, base_currency)
+    return synced_count
+
+
+# Number of ledger rows committed per SQLite transaction during a sync.
+_PERSIST_BATCH_SIZE = 200
+
+
+def _commit_transaction_batch(
+    portfolio: TradingPortfolio,
+    batch: list[tuple[Any, Any]],
+    base_currency: str,
+) -> int:
+    """Classify and upsert one batch of transactions inside a single transaction."""
+    synced_count = 0
+    with transaction.atomic():
+        for timestamp, record in batch:
+            if timezone.is_naive(timestamp):
+                timestamp = timezone.make_aware(timestamp)
+            product = record.product
+            transaction_kind = getattr(record, 'kind', None)
+            transaction_kind = getattr(transaction_kind, 'value', transaction_kind)
+            transaction_type_id = getattr(record, 'transaction_type_id', None)
+            if transaction_kind:
+                kind_text = str(transaction_kind).lower()
+                if 'dividend' in kind_text:
+                    kind = TradingTransaction.Kind.DIVIDEND
+                elif 'cashin' in kind_text or 'cash_in' in kind_text or 'cash-in' in kind_text:
+                    kind = TradingTransaction.Kind.CASHIN
+                elif 'cashout' in kind_text or 'cash_out' in kind_text or 'cash-out' in kind_text:
+                    kind = TradingTransaction.Kind.CASHOUT
+                elif 'transfer' in kind_text:
+                    amount = getattr(record, 'total_in_base_currency', 0) or 0
+                    kind = TradingTransaction.Kind.CASHIN if float(amount) >= 0 else TradingTransaction.Kind.CASHOUT
+                else:
+                    kind = TradingTransaction.Kind.OTHER
+            elif transaction_type_id in (100, 107, 114):
+                kind = TradingTransaction.Kind.DIVIDEND
+            elif transaction_type_id is not None and 200 <= transaction_type_id <= 299:
+                amount = getattr(record, 'total_in_base_currency', 0) or 0
+                kind = TradingTransaction.Kind.CASHIN if float(amount) >= 0 else TradingTransaction.Kind.CASHOUT
+            elif record.is_buy:
+                kind = TradingTransaction.Kind.BUY
+            elif record.is_sell:
+                kind = TradingTransaction.Kind.SELL
+            else:
+                kind = TradingTransaction.Kind.OTHER
+            defaults = {
+                'timestamp': timestamp,
+                'broker_instrument_id': str(record.product_id or ''),
+                'side': (
+                    TradingTransaction.Side.BUY if record.is_buy
+                    else TradingTransaction.Side.SELL if record.is_sell
+                    else TradingTransaction.Side.OTHER
+                ),
+                'kind': kind,
+                'quantity': Decimal(str(record.quantity)),
+                'price': Decimal(str(record.price)),
+                'currency': getattr(product, 'currency', '') or base_currency,
+                'currency_exchange_fee': (
+                    Decimal(str(record.auto_fx_fee_in_base_currency))
+                    if record.auto_fx_fee_in_base_currency else None
+                ),
+                'exchange_rate': (
+                    Decimal(str(record.fx_rate)) if record.fx_rate else None
+                ),
+                'broker_transaction_fee': (
+                    Decimal(str(record.fee_in_base_currency))
+                    if record.fee_in_base_currency else None
+                ),
+                'broker_transaction_fee_currency': base_currency,
+            }
+            transaction_id = str(record.id) if record.id else None
+            if transaction_id is None:
+                TradingTransaction.objects.create(portfolio=portfolio, **defaults)
+            else:
+                TradingTransaction.objects.update_or_create(
+                    portfolio=portfolio,
+                    broker_transaction_id=transaction_id,
+                    defaults=defaults,
+                )
+            synced_count += 1
     return synced_count
 
 
@@ -1312,42 +1384,67 @@ def _persist_cash_movements(
     """
     base_currency = account_info.base_currency
     synced_count = 0
+    # Commit in bounded batches to keep SQLite write locks short.
+    batch: list[Any] = []
     for movement in movements:
-        kind = classify_cash_movement(movement)
-        record_kind = _CASH_LEDGER_KINDS.get(kind)
-        if record_kind is None:  # SWEEP: internal bookkeeping
-            continue
-        if movement.change is None:
-            continue
-        timestamp = parse_datetime(movement.date)
-        if timestamp is None:
-            continue
-        if timezone.is_naive(timestamp):
-            timestamp = timezone.make_aware(timestamp)
-        if movement.currency == base_currency:
-            amount_in_base = Decimal(str(movement.change))
-        else:
-            converted = account_info.convert_to_base(
-                float(movement.change), movement.currency
+        batch.append(movement)
+        if len(batch) >= _PERSIST_BATCH_SIZE:
+            synced_count += _commit_cash_movement_batch(
+                portfolio, batch, account_info, base_currency
             )
-            amount_in_base = (
-                Decimal(str(round(converted, 8))) if converted is not None else None
-            )
-        defaults = {
-            "timestamp": timestamp,
-            "kind": record_kind,
-            "description": (movement.description or "")[:500],
-            "currency": movement.currency or base_currency,
-            "amount": Decimal(str(movement.change)),
-            "amount_in_base": amount_in_base,
-            "base_currency": base_currency,
-        }
-        CashMovementRecord.objects.update_or_create(
-            portfolio=portfolio,
-            broker_movement_id=str(movement.id),
-            defaults=defaults,
+            batch = []
+    if batch:
+        synced_count += _commit_cash_movement_batch(
+            portfolio, batch, account_info, base_currency
         )
-        synced_count += 1
+    return synced_count
+
+
+def _commit_cash_movement_batch(
+    portfolio: TradingPortfolio,
+    batch: list[Any],
+    account_info: Any,
+    base_currency: str,
+) -> int:
+    """Classify and upsert one batch of cash movements inside a transaction."""
+    synced_count = 0
+    with transaction.atomic():
+        for movement in batch:
+            kind = classify_cash_movement(movement)
+            record_kind = _CASH_LEDGER_KINDS.get(kind)
+            if record_kind is None:  # SWEEP: internal bookkeeping
+                continue
+            if movement.change is None:
+                continue
+            timestamp = parse_datetime(movement.date)
+            if timestamp is None:
+                continue
+            if timezone.is_naive(timestamp):
+                timestamp = timezone.make_aware(timestamp)
+            if movement.currency == base_currency:
+                amount_in_base = Decimal(str(movement.change))
+            else:
+                converted = account_info.convert_to_base(
+                    float(movement.change), movement.currency
+                )
+                amount_in_base = (
+                    Decimal(str(round(converted, 8))) if converted is not None else None
+                )
+            defaults = {
+                "timestamp": timestamp,
+                "kind": record_kind,
+                "description": (movement.description or "")[:500],
+                "currency": movement.currency or base_currency,
+                "amount": Decimal(str(movement.change)),
+                "amount_in_base": amount_in_base,
+                "base_currency": base_currency,
+            }
+            CashMovementRecord.objects.update_or_create(
+                portfolio=portfolio,
+                broker_movement_id=str(movement.id),
+                defaults=defaults,
+            )
+            synced_count += 1
     return synced_count
 
 
@@ -1365,31 +1462,51 @@ def _persist_instruments(
     Records without product metadata are skipped.
     """
     synced_count = 0
+    # Commit in bounded batches to keep SQLite write locks short.
+    batch: list[Any] = []
     for record in records:
-        product = getattr(record, "product", None)
-        if product is None:
-            continue
-        product_id = (
-            getattr(record, "product_id", None)
-            or getattr(record, "id", None)
-        )
-        if not product_id:
-            continue
-        exchange_id = str(getattr(product, "exchange_id", "") or "")
-        exchange = exchanges.get(exchange_id) if exchange_id else None
-        defaults = {
-            "name": getattr(product, "name", "") or "",
-            "ticker": getattr(product, "symbol", "") or "",
-            "isin": getattr(product, "isin", "") or "",
-            "currency": getattr(product, "currency", "") or "",
-            "market_name": getattr(exchange, "name", "") or "",
-            "market_mic": getattr(exchange, "mic_code", "") or "",
-            "market_country": getattr(exchange, "country", "") or "",
-        }
-        BrokerInstrument.objects.update_or_create(
-            platform=platform,
-            broker_instrument_id=str(product_id),
-            defaults=defaults,
-        )
-        synced_count += 1
+        batch.append(record)
+        if len(batch) >= _PERSIST_BATCH_SIZE:
+            synced_count += _commit_instrument_batch(platform, batch, exchanges)
+            batch = []
+    if batch:
+        synced_count += _commit_instrument_batch(platform, batch, exchanges)
+    return synced_count
+
+
+def _commit_instrument_batch(
+    platform: str,
+    batch: list[Any],
+    exchanges: dict[str, Any],
+) -> int:
+    """Upsert one batch of instruments inside a single transaction."""
+    synced_count = 0
+    with transaction.atomic():
+        for record in batch:
+            product = getattr(record, "product", None)
+            if product is None:
+                continue
+            product_id = (
+                getattr(record, "product_id", None)
+                or getattr(record, "id", None)
+            )
+            if not product_id:
+                continue
+            exchange_id = str(getattr(product, "exchange_id", "") or "")
+            exchange = exchanges.get(exchange_id) if exchange_id else None
+            defaults = {
+                "name": getattr(product, "name", "") or "",
+                "ticker": getattr(product, "symbol", "") or "",
+                "isin": getattr(product, "isin", "") or "",
+                "currency": getattr(product, "currency", "") or "",
+                "market_name": getattr(exchange, "name", "") or "",
+                "market_mic": getattr(exchange, "mic_code", "") or "",
+                "market_country": getattr(exchange, "country", "") or "",
+            }
+            BrokerInstrument.objects.update_or_create(
+                platform=platform,
+                broker_instrument_id=str(product_id),
+                defaults=defaults,
+            )
+            synced_count += 1
     return synced_count
