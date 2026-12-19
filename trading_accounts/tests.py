@@ -1252,6 +1252,8 @@ class BrokerServiceTests(TransactionTestCase):
 
 
 class BrokerTransactionSyncTests(TransactionTestCase):
+    """Transactions are persisted in batches so SQLite never holds a long write lock."""
+
     def setUp(self):
         self.user = User.objects.create_user("tx-sync", password="password")
         self.account = TradingAccount.objects.create(
@@ -1376,6 +1378,37 @@ class BrokerTransactionSyncTests(TransactionTestCase):
 
         self.assertFalse(result.success)
         self.assertIn("ne prend pas encore en charge", result.error_message)
+
+    @patch("trading_accounts.broker_service._build_client")
+    def test_sync_commits_transactions_in_batches(self, build_client):
+        """A full sync must not hold one long write transaction.
+
+        SQLite serializes writers: a single huge transaction blocks the
+        browser polling job status and surfaces "database is locked".
+        Persistence must commit in bounded batches instead.
+        """
+        transactions = [
+            self.make_transaction(7000 + index) for index in range(250)
+        ]
+        client = self.make_client(transactions)
+        build_client.return_value = client
+
+        with patch(
+            "trading_accounts.broker_service.transaction.atomic",
+            wraps=transaction.atomic,
+        ) as atomic_spy:
+            result = sync_transactions(self.account, full_sync=True)
+
+        self.assertTrue(result.success, result.error_message)
+        self.assertEqual(result.transactions_synced, 250)
+        # Count only the batches opened by the service, not Django internals.
+        batch_opens = [
+            call for call in atomic_spy.call_args_list
+            if not call.args and not call.kwargs
+        ]
+        # One atomic block per batch, not one for the whole ledger.
+        self.assertGreater(len(batch_opens), 1)
+        self.assertLessEqual(len(batch_opens), 10)
 
     @patch("trading_accounts.broker_service._build_client")
     def test_sync_reports_broker_errors(self, build_client):
