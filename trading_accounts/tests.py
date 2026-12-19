@@ -1164,6 +1164,7 @@ class BrokerServiceTests(TransactionTestCase):
         client_class.assert_called_once_with(
             device_id="device",
             user_tokens=["one", "two"],
+            timeout=60.0,
         )
 
     def test_invalid_transaction_date_is_skipped(self):

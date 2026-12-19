@@ -465,6 +465,7 @@ def _build_client(account: TradingAccount) -> DegiroClient:
     return DegiroClient(
         device_id=device_id,
         user_tokens=user_tokens,
+        timeout=60.0,
     )
 
 
