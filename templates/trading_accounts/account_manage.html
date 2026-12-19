@@ -1,0 +1,339 @@
+{% extends "base.html" %}
+
+{% block title %}Gestion du compte — {{ account.name }} — Portfolio Manager{% endblock %}
+
+{% block content %}
+<div class="navbar">
+    <div class="navbar-content">
+        <h2>Portfolio Manager</h2>
+        {% include "partials/user_menu.html" %}
+    </div>
+</div>
+
+<div class="manage-container">
+    <h1>Gestion du compte : <strong>{{ account.name }}</strong></h1>
+    <p class="account-info">
+        Plateforme : <span class="badge">{{ account.platform_name }}</span>
+        {% if account.has_valid_session %}
+            <small class="session-badge">🔐 Session active</small>
+        {% elif account.has_credentials %}
+            <small class="no-session">Pas de session</small>
+        {% endif %}
+    </p>
+
+    {% if messages %}
+        {% for message in messages %}
+            <div class="alert alert-{{ message.tags }}">
+                {{ message }}
+            </div>
+        {% endfor %}
+    {% endif %}
+    {% if error_message %}
+        <div class="alert alert-error">{{ error_message }}</div>
+    {% endif %}
+
+    <div class="form-actions top-actions">
+        <a href="{% url 'trading_accounts:account_list' %}" class="btn-cancel">← Retour à la liste</a>
+    </div>
+
+    <!-- Section 1 : Informations du compte -->
+    <section class="form-section">
+        <h2>Informations du compte</h2>
+        <form method="post">
+            {% csrf_token %}
+            <input type="hidden" name="action" value="save_account">
+            <div class="form-group">
+                <label for="{{ account_form.name.id_for_label }}">Nom du compte <span class="required">*</span></label>
+                {{ account_form.name }}
+                {{ account_form.name.errors }}
+            </div>
+            <div class="form-group">
+                <label for="{{ account_form.platform.id_for_label }}">Plateforme <span class="required">*</span></label>
+                {{ account_form.platform }}
+                {{ account_form.platform.errors }}
+            </div>
+            <div class="form-group checkbox">
+                <label for="{{ account_form.is_active.id_for_label }}">
+                    {{ account_form.is_active }}
+                    <span>Compte actif</span>
+                </label>
+                <small class="help-text">Décochez pour désactiver temporairement ce compte</small>
+            </div>
+            {% if account_form.non_field_errors %}
+                <div class="errorlist">{{ account_form.non_field_errors }}</div>
+            {% endif %}
+            <div class="form-actions">
+                <button type="submit" class="btn-submit">💾 Enregistrer</button>
+            </div>
+        </form>
+    </section>
+
+    <!-- Section 2 : Identifiants broker -->
+    <section class="form-section">
+        <h2>Identifiants broker</h2>
+        <form method="post">
+            {% csrf_token %}
+            <input type="hidden" name="action" value="save_credentials">
+            <div class="form-group">
+                <label for="{{ credentials_form.broker_username.id_for_label }}">{{ credentials_form.broker_username.label }}</label>
+                {{ credentials_form.broker_username }}
+                {% if credentials_form.broker_username.help_text %}<small class="help-text">{{ credentials_form.broker_username.help_text }}</small>{% endif %}
+                {{ credentials_form.broker_username.errors }}
+            </div>
+            <div class="form-group">
+                <label for="{{ credentials_form.password.id_for_label }}">{{ credentials_form.password.label }}</label>
+                {{ credentials_form.password }}
+                {% if account.has_credentials %}
+                    <small class="help-text">Laissez vide pour conserver {{ credentials_form.password.label|lower }} déjà enregistré.</small>
+                {% endif %}
+                {{ credentials_form.password.errors }}
+            </div>
+            {% if credentials_form.is_etoro %}
+            <div class="form-group">
+                <label>{{ credentials_form.etoro_environment.label }}</label>
+                {{ credentials_form.etoro_environment }}
+                {{ credentials_form.etoro_environment.errors }}
+            </div>
+            {% endif %}
+            {% if credentials_form.non_field_errors %}
+                <div class="errorlist">{{ credentials_form.non_field_errors }}</div>
+            {% endif %}
+            <div class="form-actions">
+                <button type="submit" class="btn-submit">💾 Enregistrer les identifiants</button>
+            </div>
+        </form>
+
+        {% if challenge and challenge_action == 'test_connection' %}
+            <div class="challenge-block">
+                <h3>Validation requise par le broker</h3>
+                {% if challenge.error_message %}
+                    <div class="alert alert-error">{{ challenge.error_message }}</div>
+                {% endif %}
+                <form method="post">
+                    {% csrf_token %}
+                    <input type="hidden" name="action" value="test_connection">
+                    {% include "partials/broker_challenge.html" %}
+                    <div class="form-actions">
+                        <button type="submit" class="btn-submit">
+                            {% if challenge.requires_captcha %}Valider le CAPTCHA{% elif challenge.requires_2fa and 'in_app' in challenge.two_factor_methods %}J'ai approuvé la demande{% elif challenge.requires_2fa %}Valider le code{% else %}Tester la connexion{% endif %}
+                        </button>
+                    </div>
+                </form>
+            </div>
+        {% else %}
+            <form method="post" class="test-connection-form">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="test_connection">
+                <div class="form-actions">
+                    <button type="submit" class="btn-secondary" {% if not account.has_credentials %}disabled title="Enregistrez d'abord les identifiants"{% endif %}>
+                        🔐 Tester la connexion
+                    </button>
+                </div>
+            </form>
+        {% endif %}
+    </section>
+
+    <!-- Section 3 : Portefeuilles découverts -->
+    <section id="portfolios" class="form-section">
+        <h2>Portefeuilles découverts</h2>
+        {% if portfolios %}
+            <ul class="portfolio-list">
+                {% for portfolio in portfolios %}
+                    <li>
+                        <strong>{{ portfolio.name }}</strong>
+                        {% if portfolio.broker_portfolio_id %}<small>{{ portfolio.broker_portfolio_id }}</small>{% endif %}
+                        {% if portfolio.account_type %}<span>({{ portfolio.account_type }})</span>{% endif %}
+                        {% if not portfolio.is_active %}<small>Inactif</small>{% endif %}
+                        {% if portfolio.last_sync_at %}<small>Synchro : {{ portfolio.last_sync_at|date:"d/m/Y H:i" }}</small>{% endif %}
+                        <a href="{% url 'trading_accounts:portfolio_transactions' portfolio.pk %}">Transactions</a>
+                    </li>
+                {% endfor %}
+            </ul>
+        {% else %}
+            <p>Aucun portefeuille découvert pour ce compte.</p>
+        {% endif %}
+
+        {% if can_discover %}
+            {% if challenge and challenge_action == 'discover' %}
+                <div class="challenge-block">
+                    <h3>Validation requise par le broker</h3>
+                    {% if challenge.error_message %}
+                        <div class="alert alert-error">{{ challenge.error_message }}</div>
+                    {% endif %}
+                    <form method="post">
+                        {% csrf_token %}
+                        <input type="hidden" name="action" value="discover">
+                        {% include "partials/broker_challenge.html" %}
+                        <div class="form-actions">
+                            <button type="submit" class="btn-submit">
+                                {% if challenge.requires_captcha %}Valider le CAPTCHA{% elif challenge.requires_2fa and 'in_app' in challenge.two_factor_methods %}J'ai approuvé la demande{% else %}Valider le code{% endif %}
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            {% else %}
+                <form method="post">
+                    {% csrf_token %}
+                    <input type="hidden" name="action" value="discover">
+                    <div class="form-actions">
+                        <button type="submit" class="btn-submit" {% if not account.has_credentials %}disabled title="Enregistrez d'abord les identifiants"{% endif %}>
+                            🔍 Découvrir les portefeuilles
+                        </button>
+                    </div>
+                </form>
+            {% endif %}
+        {% endif %}
+    </section>
+
+    <!-- Section 4 : Synchronisation -->
+    <section class="form-section">
+        <h2>Synchronisation</h2>
+        <div class="transaction-actions">
+            <form method="post">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="sync_full">
+                <button type="submit" class="btn-transaction-sync"
+                    {% if not can_sync_transactions %}disabled{% endif %}
+                    title="{% if not can_sync_transactions %}Transactions non prises en charge par ce connecteur{% else %}Récupérer l'historique complet; une reconnexion sera demandée si nécessaire{% endif %}">
+                    Synchronisation complète
+                </button>
+            </form>
+            <form method="post">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="sync_incremental">
+                <button type="submit" class="btn-transaction-sync btn-incremental"
+                    {% if not can_sync_transactions %}disabled{% endif %}
+                    title="{% if not can_sync_transactions %}Transactions non prises en charge par ce connecteur{% else %}Récupérer les transactions depuis la dernière date connue{% endif %}">
+                    Synchronisation incrémentale
+                </button>
+            </form>
+        </div>
+        {% if not can_sync_transactions %}
+            <small>Transactions non prises en charge par ce connecteur.</small>
+        {% endif %}
+    </section>
+
+    <!-- Zone danger -->
+    <section class="form-section danger-zone">
+        <h2>Suppression</h2>
+        <p>Supprime définitivement ce compte, ses portefeuilles, positions et transactions.</p>
+        <a href="{% url 'trading_accounts:account_delete' account.pk %}" class="btn-delete">
+            🗑️ Supprimer ce compte
+        </a>
+    </section>
+</div>
+
+<style>
+    .navbar {
+        background: white;
+        padding: 15px 0;
+        box-shadow: 0 2px 5px rgba(0, 0, 0, 0.1);
+        margin-bottom: 30px;
+    }
+    .navbar-content {
+        max-width: 1200px;
+        margin: 0 auto;
+        padding: 0 20px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+    }
+    .navbar h2 { color: #333; }
+    .navbar a { color: #667eea; text-decoration: none; font-weight: 500; }
+    .navbar a:hover { text-decoration: underline; }
+
+    .manage-container {
+        background: white;
+        border-radius: 10px;
+        padding: 30px;
+        box-shadow: 0 5px 20px rgba(0, 0, 0, 0.1);
+        max-width: 700px;
+        margin: 0 auto;
+    }
+    .manage-container h1 { color: #333; margin-bottom: 10px; font-size: 24px; }
+    .account-info { color: #666; margin-bottom: 20px; }
+
+    .form-section {
+        border-top: 1px solid #eee;
+        padding: 20px 0;
+    }
+    .form-section h2 { color: #333; font-size: 18px; margin-bottom: 15px; }
+    .form-group { margin-bottom: 18px; }
+    .form-group label { display: block; color: #333; font-weight: 600; margin-bottom: 6px; }
+    .form-control {
+        width: 100%;
+        padding: 11px;
+        border: 1px solid #ccd0d5;
+        border-radius: 5px;
+        font-size: 14px;
+        box-sizing: border-box;
+    }
+    .form-control:focus {
+        outline: none;
+        border-color: #667eea;
+        box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.1);
+    }
+    .help-text { display: block; color: #999; font-size: 12px; margin-top: 5px; }
+    .errorlist { color: #b42318; }
+    .form-actions { display: flex; gap: 10px; margin-top: 15px; flex-wrap: wrap; }
+    .top-actions { margin-bottom: 10px; }
+    .btn-submit, .btn-secondary, .btn-cancel, .btn-delete {
+        padding: 10px 15px;
+        border: 0;
+        border-radius: 5px;
+        text-decoration: none;
+        font-weight: 600;
+        cursor: pointer;
+        display: inline-block;
+    }
+    .btn-submit { color: white; background: #596fe2; }
+    .btn-submit:disabled { background: #b0b7c3; cursor: not-allowed; }
+    .btn-secondary { color: #333; background: #e9ecef; }
+    .btn-secondary:disabled { color: #999; cursor: not-allowed; }
+    .btn-cancel { color: #333; background: #e9ecef; }
+    .btn-delete { color: white; background: #d92d20; }
+
+    .challenge-block {
+        margin-top: 20px;
+        padding: 15px;
+        border: 1px solid #667eea;
+        border-radius: 8px;
+        background: #f7f8ff;
+    }
+    .challenge-block h3 { margin-top: 0; color: #333; font-size: 16px; }
+
+    .portfolio-list { list-style: none; padding: 0; }
+    .portfolio-list li {
+        padding: 10px 0;
+        border-bottom: 1px solid #f0f0f0;
+        display: flex;
+        gap: 10px;
+        align-items: center;
+        flex-wrap: wrap;
+    }
+    .portfolio-list small { color: #666; }
+    .portfolio-list a { color: #667eea; font-weight: 600; }
+
+    .transaction-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+    .btn-transaction-sync {
+        padding: 10px 15px;
+        border: 0;
+        border-radius: 5px;
+        background: #596fe2;
+        color: white;
+        font-weight: 600;
+        cursor: pointer;
+    }
+    .btn-transaction-sync.btn-incremental { background: #0ea5a4; }
+    .btn-transaction-sync:disabled { background: #b0b7c3; cursor: not-allowed; }
+
+    .danger-zone { border-top: 2px solid #d92d20; }
+    .danger-zone h2 { color: #d92d20; }
+
+    .alert { padding: 12px; border-radius: 5px; margin-bottom: 15px; }
+    .alert-success { background: #e6f7ec; color: #1a7f37; }
+    .alert-error { background: #fdecea; color: #b42318; }
+    .alert-info { background: #e8f0fe; color: #1a56db; }
+    .alert-warning { background: #fff4e5; color: #b45309; }
+</style>
+{% endblock %}

@@ -463,11 +463,13 @@ class TradingAccountViewsTests(TestCase):
     )
     def test_update_account_keeps_current_user(self, _available):
         response = self.client.post(
-            reverse("trading_accounts:account_update", args=[self.account.pk]),
-            {"name": "Renamed", "platform": "DEGIRO", "is_active": "on"},
+            reverse("trading_accounts:account_manage", args=[self.account.pk]),
+            {"action": "save_account", "name": "Renamed", "platform": "DEGIRO", "is_active": "on"},
         )
 
-        self.assertRedirects(response, reverse("trading_accounts:account_list"))
+        self.assertRedirects(
+            response, reverse("trading_accounts:account_manage", args=[self.account.pk])
+        )
         self.account.refresh_from_db()
         self.assertEqual(self.account.name, "Renamed")
         self.assertEqual(self.account.user, self.user)
@@ -480,7 +482,7 @@ class TradingAccountViewsTests(TestCase):
         )
 
         response = self.client.get(
-            reverse("trading_accounts:account_update", args=[private_account.pk])
+            reverse("trading_accounts:account_manage", args=[private_account.pk])
         )
 
         self.assertEqual(response.status_code, 404)
@@ -1745,9 +1747,9 @@ class BrokerInstrumentSyncTests(TransactionTestCase):
 
 
 @modify_settings(MIDDLEWARE={"remove": "accounts.middleware.SetupWizardMiddleware"})
-class BrokerLoginViewTests(TestCase):
+class BrokerAccountManageViewTests(TestCase):
     def setUp(self):
-        self.user = User.objects.create_user("login-user", password="password")
+        self.user = User.objects.create_user("manage-user", password="password")
         self.account = TradingAccount.objects.create(
             user=self.user,
             name="Degiro",
@@ -1756,45 +1758,23 @@ class BrokerLoginViewTests(TestCase):
         )
         self.client.force_login(self.user)
 
-    def test_login_page_redirects_to_credentials_configuration_when_missing(self):
+    def test_manage_page_renders_all_sections(self):
         response = self.client.get(
-            reverse("trading_accounts:broker_login", args=[self.account.pk])
-        )
-
-        self.assertRedirects(
-            response,
-            reverse("trading_accounts:broker_credentials", args=[self.account.pk]),
-        )
-
-    def test_login_view_hides_session_section(self):
-        self.account.broker_password = "secret"
-        self.account.save()
-
-        response = self.client.get(
-            reverse("trading_accounts:broker_login", args=[self.account.pk])
+            reverse("trading_accounts:account_manage", args=[self.account.pk])
         )
 
         self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Informations du compte")
+        self.assertContains(response, "Identifiants broker")
+        self.assertContains(response, "Portefeuilles découverts")
+        self.assertContains(response, "Synchronisation")
+        self.assertContains(response, "Tester la connexion")
+        self.assertContains(response, "Découvrir les portefeuilles")
+        self.assertContains(response, "Supprimer ce compte")
         self.assertNotContains(response, "_session_token")
 
-    @patch("trading_accounts.views.login_to_broker")
-    def test_login_post_uses_credentials_and_redirects_after_success(self, login):
-        self.account.broker_password = "secret"
-        self.account.save()
-        login.return_value = LoginResult(success=True)
-
-        response = self.client.post(
-            reverse("trading_accounts:broker_login", args=[self.account.pk]),
-            {"password": "", "totp_code": ""},
-        )
-
-        self.assertRedirects(response, reverse("trading_accounts:account_list"))
-        login.assert_called_once_with(
-            self.account, "secret", None, None, None, None, False
-        )
-
-    def test_login_view_does_not_expose_other_users_account(self):
-        other = User.objects.create_user("other-login", password="password")
+    def test_manage_page_does_not_expose_other_users_account(self):
+        other = User.objects.create_user("other-manage", password="password")
         account = TradingAccount.objects.create(
             user=other,
             name="Private",
@@ -1803,13 +1783,70 @@ class BrokerLoginViewTests(TestCase):
         )
 
         response = self.client.get(
-            reverse("trading_accounts:broker_login", args=[account.pk])
+            reverse("trading_accounts:account_manage", args=[account.pk])
         )
 
         self.assertEqual(response.status_code, 404)
 
+    def test_save_account_action_updates_account(self):
+        response = self.client.post(
+            reverse("trading_accounts:account_manage", args=[self.account.pk]),
+            {"action": "save_account", "name": "Renamed", "platform": "DEGIRO", "is_active": "on"},
+        )
+
+        self.assertRedirects(
+            response, reverse("trading_accounts:account_manage", args=[self.account.pk])
+        )
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.name, "Renamed")
+
+    def test_save_credentials_action_stores_credentials(self):
+        response = self.client.post(
+            reverse("trading_accounts:account_manage", args=[self.account.pk]),
+            {
+                "action": "save_credentials",
+                "broker_username": "new@example.com",
+                "password": "secret",
+            },
+        )
+
+        self.assertRedirects(
+            response, reverse("trading_accounts:account_manage", args=[self.account.pk])
+        )
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.broker_username, "new@example.com")
+        self.assertTrue(self.account.broker_password)
+
+    def test_unknown_action_redirects_back_to_manage_page(self):
+        response = self.client.post(
+            reverse("trading_accounts:account_manage", args=[self.account.pk]),
+            {"action": "not_a_real_action"},
+        )
+
+        self.assertRedirects(
+            response, reverse("trading_accounts:account_manage", args=[self.account.pk])
+        )
+
     @patch("trading_accounts.views.login_to_broker")
-    def test_login_view_renders_second_factor_challenge(self, login):
+    def test_test_connection_success_shows_message(self, login):
+        self.account.broker_password = "secret"
+        self.account.save()
+        login.return_value = LoginResult(success=True)
+
+        response = self.client.post(
+            reverse("trading_accounts:account_manage", args=[self.account.pk]),
+            {"action": "test_connection"},
+            follow=True,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "réussie")
+        login.assert_called_once_with(
+            self.account, "secret", None, None, None, None, False
+        )
+
+    @patch("trading_accounts.views.login_to_broker")
+    def test_test_connection_renders_second_factor_challenge(self, login):
         self.account.broker_password = "secret"
         self.account.save()
         login.return_value = LoginResult(
@@ -1817,19 +1854,25 @@ class BrokerLoginViewTests(TestCase):
             requires_2fa=True,
             two_factor_methods=["totp"],
             error_message="Code TOTP requis",
+            challenge_state={"foo": "bar"},
         )
 
         response = self.client.post(
-            reverse("trading_accounts:broker_login", args=[self.account.pk]),
-            {"password": "", "totp_code": "123456"},
+            reverse("trading_accounts:account_manage", args=[self.account.pk]),
+            {"action": "test_connection"},
         )
 
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "Code TOTP requis")
-        self.assertTrue(response.context["requires_2fa"])
+        self.assertContains(response, 'name="totp_code"')
+        self.assertTrue(response.context["challenge"].requires_2fa)
+        self.assertEqual(response.context["challenge_action"], "test_connection")
+        self.assertIn(
+            f"broker_auth_challenge_{self.account.pk}", self.client.session
+        )
 
     @patch("trading_accounts.views.login_to_broker")
-    def test_login_view_displays_broker_error(self, login):
+    def test_test_connection_displays_broker_error(self, login):
         self.account.broker_password = "secret"
         self.account.save()
         login.return_value = LoginResult(
@@ -1838,18 +1881,25 @@ class BrokerLoginViewTests(TestCase):
         )
 
         response = self.client.post(
-            reverse("trading_accounts:broker_login", args=[self.account.pk]),
-            {"password": "", "totp_code": ""},
+            reverse("trading_accounts:account_manage", args=[self.account.pk]),
+            {"action": "test_connection"},
         )
 
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "Identifiants incorrects")
 
+    def test_test_connection_without_credentials_shows_error(self):
+        response = self.client.post(
+            reverse("trading_accounts:account_manage", args=[self.account.pk]),
+            {"action": "test_connection"},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "abord les identifiants broker pour ce compte")
+
     @patch("trading_accounts.views.store_degiro_portfolios")
     @patch("trading_accounts.views.discover_degiro_portfolios")
-    def test_discover_portfolios_flow_stores_discovered_portfolios(
-        self, discover, store
-    ):
+    def test_discover_action_stores_discovered_portfolios(self, discover, store):
         self.account.broker_password = "secret"
         self.account.save()
         discover.return_value = PortfolioDiscoveryResult(
@@ -1859,13 +1909,13 @@ class BrokerLoginViewTests(TestCase):
         store.return_value = 1
 
         response = self.client.post(
-            reverse("trading_accounts:broker_login", args=[self.account.pk]),
-            {"password": "", "totp_code": "", "return_to": "discover_portfolios"},
+            reverse("trading_accounts:account_manage", args=[self.account.pk]),
+            {"action": "discover"},
         )
 
         self.assertRedirects(
             response,
-            f"{reverse('trading_accounts:account_update', args=[self.account.pk])}#portfolios",
+            f"{reverse('trading_accounts:account_manage', args=[self.account.pk])}#portfolios",
         )
         discover.assert_called_once_with(
             self.account,
@@ -1880,7 +1930,7 @@ class BrokerLoginViewTests(TestCase):
         )
 
     @patch("trading_accounts.views.discover_degiro_portfolios")
-    def test_discover_portfolios_flow_renders_auth_challenge(self, discover):
+    def test_discover_action_renders_auth_challenge(self, discover):
         self.account.broker_password = "secret"
         self.account.save()
         discover.return_value = PortfolioDiscoveryResult(
@@ -1894,16 +1944,17 @@ class BrokerLoginViewTests(TestCase):
         )
 
         response = self.client.post(
-            reverse("trading_accounts:broker_login", args=[self.account.pk]),
-            {"password": "", "totp_code": "", "return_to": "discover_portfolios"},
+            reverse("trading_accounts:account_manage", args=[self.account.pk]),
+            {"action": "discover"},
         )
 
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "Code TOTP requis")
-        self.assertTrue(response.context["requires_2fa"])
+        self.assertTrue(response.context["challenge"].requires_2fa)
+        self.assertEqual(response.context["challenge_action"], "discover")
 
     @patch("trading_accounts.views.discover_degiro_portfolios")
-    def test_discover_portfolios_flow_forwards_totp_code_on_retry(self, discover):
+    def test_discover_action_forwards_totp_code_on_retry(self, discover):
         self.account.broker_password = "secret"
         self.account.save()
         discover.return_value = PortfolioDiscoveryResult(
@@ -1912,17 +1963,17 @@ class BrokerLoginViewTests(TestCase):
         )
 
         self.client.post(
-            reverse("trading_accounts:broker_login", args=[self.account.pk]),
-            {"password": "", "totp_code": "", "return_to": "discover_portfolios"},
+            reverse("trading_accounts:account_manage", args=[self.account.pk]),
+            {"action": "discover"},
         )
         response = self.client.post(
-            reverse("trading_accounts:broker_login", args=[self.account.pk]),
-            {"password": "", "totp_code": "123456", "return_to": "discover_portfolios"},
+            reverse("trading_accounts:account_manage", args=[self.account.pk]),
+            {"action": "discover", "totp_code": "123456"},
         )
 
         self.assertRedirects(
             response,
-            f"{reverse('trading_accounts:account_update', args=[self.account.pk])}#portfolios",
+            f"{reverse('trading_accounts:account_manage', args=[self.account.pk])}#portfolios",
         )
         discover.assert_called_with(
             self.account,
@@ -1934,7 +1985,7 @@ class BrokerLoginViewTests(TestCase):
         )
 
     @patch("trading_accounts.views.discover_degiro_portfolios")
-    def test_discover_portfolios_flow_reports_errors(self, discover):
+    def test_discover_action_reports_errors(self, discover):
         self.account.broker_password = "secret"
         self.account.save()
         discover.return_value = PortfolioDiscoveryResult(
@@ -1942,16 +1993,59 @@ class BrokerLoginViewTests(TestCase):
         )
 
         response = self.client.post(
-            reverse("trading_accounts:broker_login", args=[self.account.pk]),
-            {"password": "", "totp_code": "", "return_to": "discover_portfolios"},
+            reverse("trading_accounts:account_manage", args=[self.account.pk]),
+            {"action": "discover"},
             follow=True,
         )
 
         self.assertContains(response, "Erreur Degiro: indisponible")
 
+    def test_discover_action_requires_credentials(self):
+        response = self.client.post(
+            reverse("trading_accounts:account_manage", args=[self.account.pk]),
+            {"action": "discover"},
+            follow=True,
+        )
+
+        self.assertContains(response, "abord les identifiants broker pour ce compte")
+
+    @patch("trading_accounts.views.enqueue_sync_job")
+    def test_sync_actions_queue_matching_job_kinds(self, enqueue):
+        self.account.broker_username = "degiro-user"
+        self.account.broker_password = "secret"
+        self.account.save()
+
+        self.client.post(
+            reverse("trading_accounts:account_manage", args=[self.account.pk]),
+            {"action": "sync_full"},
+        )
+        self.client.post(
+            reverse("trading_accounts:account_manage", args=[self.account.pk]),
+            {"action": "sync_incremental"},
+        )
+
+        self.assertEqual(
+            set(TradingAccountSyncJob.objects.values_list('kind', flat=True)),
+            {
+                TradingAccountSyncJob.Kind.TRANSACTIONS_FULL,
+                TradingAccountSyncJob.Kind.TRANSACTIONS_INCREMENTAL,
+            },
+        )
+        self.assertEqual(enqueue.call_count, 2)
+
+    def test_sync_action_without_credentials_redirects_to_manage_page(self):
+        response = self.client.post(
+            reverse("trading_accounts:account_manage", args=[self.account.pk]),
+            {"action": "sync_full"},
+        )
+
+        self.assertRedirects(
+            response, reverse("trading_accounts:account_manage", args=[self.account.pk])
+        )
+
 
 @modify_settings(MIDDLEWARE={"remove": "accounts.middleware.SetupWizardMiddleware"})
-class BrokerSyncViewTests(TestCase):
+class SyncJobProgressViewTests(TestCase):
     def setUp(self):
         self.user = User.objects.create_user("sync-view", password="password")
         self.account = TradingAccount.objects.create(
@@ -1960,17 +2054,6 @@ class BrokerSyncViewTests(TestCase):
             platform="DEGIRO",
         )
         self.client.force_login(self.user)
-
-    def test_sync_view_redirects_to_credentials_when_session_is_missing(self):
-        response = self.client.post(
-            reverse("trading_accounts:broker_sync", args=[self.account.pk]),
-        )
-
-        self.assertEqual(response.status_code, 302)
-        self.assertEqual(
-            response.url,
-            reverse("trading_accounts:broker_credentials", args=[self.account.pk]),
-        )
 
     def test_progress_page_renders_totp_challenge_for_a_waiting_job(self):
         self.account.broker_username = "degiro-user"
@@ -1989,39 +2072,6 @@ class BrokerSyncViewTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "Code TOTP")
         self.assertContains(response, 'name="totp_code"')
-
-    @patch("trading_accounts.views.enqueue_sync_job")
-    def test_sync_view_queues_a_positions_job(self, enqueue):
-        self.account.broker_username = "degiro-user"
-        self.account.broker_password = "secret"
-        self.account.save()
-
-        response = self.client.post(
-            reverse("trading_accounts:broker_sync", args=[self.account.pk]),
-        )
-
-        job = TradingAccountSyncJob.objects.get(account=self.account)
-        self.assertRedirects(
-            response, reverse("trading_accounts:sync_job_detail", args=[job.pk]),
-            fetch_redirect_response=False,
-        )
-        self.assertEqual(job.kind, TradingAccountSyncJob.Kind.POSITIONS)
-        enqueue.assert_called_once_with(job.pk)
-
-    @patch("trading_accounts.views.enqueue_sync_job")
-    def test_sync_view_shows_progress_after_queueing(self, enqueue):
-        self.account.broker_username = "degiro-user"
-        self.account.broker_password = "secret"
-        self.account.save()
-
-        response = self.client.post(
-            reverse("trading_accounts:broker_sync", args=[self.account.pk]),
-            follow=True,
-        )
-
-        self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "Synchronisation du compte")
-        enqueue.assert_called_once()
 
     def test_progress_page_renders_the_stage_checklist(self):
         job = TradingAccountSyncJob.objects.create(
@@ -2060,16 +2110,20 @@ class BrokerSyncViewTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["stage"], "cash_movements")
 
-    def test_sync_view_does_not_access_another_users_account(self):
+    def test_progress_page_does_not_access_another_users_job(self):
         other_user = User.objects.create_user("other-sync", password="password")
         other_account = TradingAccount.objects.create(
             user=other_user,
             name="Private",
             platform="DEGIRO",
         )
+        job = TradingAccountSyncJob.objects.create(
+            account=other_account,
+            kind=TradingAccountSyncJob.Kind.TRANSACTIONS_FULL,
+        )
 
-        response = self.client.post(
-            reverse("trading_accounts:broker_sync", args=[other_account.pk])
+        response = self.client.get(
+            reverse("trading_accounts:sync_job_detail", args=[job.pk])
         )
 
         self.assertEqual(response.status_code, 404)
@@ -2121,7 +2175,7 @@ class BrokerTransactionSyncViewTests(TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertEqual(
             response.url,
-            reverse("trading_accounts:broker_credentials", args=[self.account.pk]),
+            reverse("trading_accounts:account_manage", args=[self.account.pk]),
         )
 
     @patch("trading_accounts.views.enqueue_sync_job")
