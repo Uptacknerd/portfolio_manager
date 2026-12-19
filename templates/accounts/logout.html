@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+
+{% block title %}Déconnexion - Portfolio Manager{% endblock %}
+
+{% block content %}
+<div class="container" style="text-align: center;">
+    <h1>Déconnexion réussie</h1>
+    <p style="color: #666; margin: 20px 0;">Vous avez été déconnecté avec succès.</p>
+    <a href="{% url 'login' %}" style="
+        display: inline-block;
+        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+        color: white;
+        padding: 12px 30px;
+        border-radius: 5px;
+        text-decoration: none;
+        font-weight: 600;
+    ">Retour à la connexion</a>
+</div>
+{% endblock %}

@@ -1,0 +1,325 @@
+{% extends "base.html" %}
+
+{% block title %}
+    {% if form.instance.pk %}Modifier{% else %}Créer{% endif %} Compte de Trading - Portfolio Manager
+{% endblock %}
+
+{% block content %}
+<div class="navbar">
+    <div class="navbar-content">
+        <h2>Portfolio Manager</h2>
+        {% include "partials/user_menu.html" %}
+    </div>
+</div>
+
+<div class="form-container">
+    <h1>
+        {% if form.instance.pk %}
+            Modifier le compte: <strong>{{ form.instance.name }}</strong>
+        {% else %}
+            Créer un nouveau compte de trading
+        {% endif %}
+    </h1>
+
+    {% if messages %}
+        {% for message in messages %}
+            <div class="alert alert-{{ message.tags }}">
+                {{ message }}
+            </div>
+        {% endfor %}
+    {% endif %}
+
+    <form method="post" class="account-form">
+        {% csrf_token %}
+
+        <div class="form-section">
+            <h2>Informations du Compte</h2>
+
+            <div class="form-group">
+                <label for="{{ form.name.id_for_label }}">
+                    Nom du Compte <span class="required">*</span>
+                </label>
+                {{ form.name }}
+                {% if form.name.errors %}
+                    <div class="error-message">
+                        {{ form.name.errors }}
+                    </div>
+                {% endif %}
+                <small class="help-text">Ex: Mon Binance, Trading Pro, Long Term</small>
+            </div>
+
+            <div class="form-group">
+                <label for="{{ form.platform.id_for_label }}">
+                    Plateforme <span class="required">*</span>
+                </label>
+                {{ form.platform }}
+                {% if form.platform.errors %}
+                    <div class="error-message">
+                        {{ form.platform.errors }}
+                    </div>
+                {% endif %}
+            </div>
+
+            <div class="form-group checkbox">
+                <label for="{{ form.is_active.id_for_label }}">
+                    {{ form.is_active }}
+                    <span>Compte actif</span>
+                </label>
+                <small class="help-text">Décochez pour désactiver temporairement ce compte</small>
+            </div>
+        </div>
+
+        {% if form.non_field_errors %}
+            <div class="error-section">
+                <h3>Erreur</h3>
+                {% for error in form.non_field_errors %}
+                    <p class="error-message">{{ error }}</p>
+                {% endfor %}
+            </div>
+        {% endif %}
+
+        <div class="form-actions">
+            <button type="submit" class="btn-submit">
+                {% if form.instance.pk %}
+                    💾 Mettre à jour
+                {% else %}
+                    ✅ Créer le compte
+                {% endif %}
+            </button>
+            <a href="{% url 'trading_accounts:account_list' %}" class="btn-cancel">
+                Annuler
+            </a>
+        </div>
+    </form>
+
+    {% if form.instance.pk %}
+        <section id="portfolios" class="form-section portfolio-section">
+            <h2>Portefeuilles du broker</h2>
+            {% if portfolios %}
+                <ul>
+                    {% for portfolio in portfolios %}
+                        <li>
+                            <strong>{{ portfolio.name }}</strong>
+                            {% if portfolio.broker_portfolio_id %}<small>{{ portfolio.broker_portfolio_id }}</small>{% endif %}
+                            {% if portfolio.account_type %}<span>({{ portfolio.account_type }})</span>{% endif %}
+                            {% if not portfolio.is_active %}<small>Inactif</small>{% endif %}
+                            <a href="{% url 'trading_accounts:portfolio_transactions' portfolio.pk %}">Transactions</a>
+                        </li>
+                    {% endfor %}
+                </ul>
+            {% else %}
+                <p>Aucun portefeuille découvert pour ce compte.</p>
+            {% endif %}
+            {% if form.instance.platform == 'BOURSE_DIRECT' or form.instance.platform == 'DEGIRO' or form.instance.platform == 'ETORO' %}
+                <form method="post" action="{% url 'trading_accounts:discover_portfolios' form.instance.pk %}">
+                    {% csrf_token %}
+                    <button type="submit" class="btn-submit">Découvrir les portefeuilles</button>
+                </form>
+            {% endif %}
+        </section>
+    {% endif %}
+</div>
+
+<style>
+    .navbar {
+        background: white;
+        padding: 15px 0;
+        box-shadow: 0 2px 5px rgba(0, 0, 0, 0.1);
+        margin-bottom: 30px;
+    }
+
+    .navbar-content {
+        max-width: 1200px;
+        margin: 0 auto;
+        padding: 0 20px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+    }
+
+    .navbar h2 {
+        color: #333;
+    }
+
+    .navbar a {
+        color: #667eea;
+        text-decoration: none;
+        font-weight: 500;
+    }
+
+    .form-container {
+        background: white;
+        border-radius: 10px;
+        padding: 30px;
+        box-shadow: 0 5px 20px rgba(0, 0, 0, 0.1);
+        max-width: 600px;
+        margin: 0 auto;
+    }
+
+    .form-container h1 {
+        color: #333;
+        margin-bottom: 30px;
+        font-size: 24px;
+    }
+
+    .form-section {
+        margin-bottom: 30px;
+    }
+
+    .form-section h2 {
+        color: #333;
+        font-size: 16px;
+        margin-bottom: 20px;
+        padding-bottom: 10px;
+        border-bottom: 2px solid #f0f0f0;
+    }
+
+    .form-group {
+        margin-bottom: 20px;
+    }
+
+    .form-group label {
+        display: block;
+        color: #333;
+        font-weight: 600;
+        margin-bottom: 8px;
+    }
+
+    .required {
+        color: #e74c3c;
+    }
+
+    .form-group input,
+    .form-group select,
+    .form-group textarea {
+        width: 100%;
+        padding: 12px;
+        border: 1px solid #ddd;
+        border-radius: 5px;
+        font-size: 14px;
+        font-family: inherit;
+        transition: border-color 0.3s;
+    }
+
+    .form-group input:focus,
+    .form-group select:focus,
+    .form-group textarea:focus {
+        outline: none;
+        border-color: #667eea;
+        box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.1);
+    }
+
+    .form-group.checkbox {
+        margin-top: 20px;
+    }
+
+    .form-group.checkbox label {
+        display: flex;
+        align-items: center;
+        font-weight: 500;
+        cursor: pointer;
+    }
+
+    .form-group.checkbox input {
+        width: auto;
+        margin-right: 10px;
+        cursor: pointer;
+    }
+
+    .form-group.checkbox span {
+        color: #333;
+    }
+
+    .help-text {
+        display: block;
+        color: #999;
+        font-size: 12px;
+        margin-top: 5px;
+        font-weight: normal;
+    }
+
+    .error-message {
+        color: #e74c3c;
+        background: #fadbd8;
+        padding: 8px;
+        border-radius: 3px;
+        margin-top: 5px;
+        font-size: 12px;
+    }
+
+    .error-section {
+        background: #f8d7da;
+        border: 1px solid #f5c6cb;
+        color: #721c24;
+        padding: 15px;
+        border-radius: 5px;
+        margin-bottom: 20px;
+    }
+
+    .error-section h3 {
+        margin-top: 0;
+        margin-bottom: 10px;
+    }
+
+    .form-actions {
+        display: flex;
+        gap: 10px;
+        margin-top: 30px;
+        padding-top: 20px;
+        border-top: 1px solid #eee;
+    }
+
+    .btn-submit {
+        flex: 1;
+        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+        color: white;
+        padding: 12px;
+        border: none;
+        border-radius: 5px;
+        font-size: 14px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: transform 0.2s;
+    }
+
+    .btn-submit:hover {
+        transform: translateY(-2px);
+        box-shadow: 0 5px 15px rgba(102, 126, 234, 0.4);
+    }
+
+    .btn-cancel {
+        flex: 1;
+        background: #e8e8e8;
+        color: #333;
+        padding: 12px;
+        border-radius: 5px;
+        text-align: center;
+        text-decoration: none;
+        font-weight: 600;
+        transition: background 0.2s;
+    }
+
+    .btn-cancel:hover {
+        background: #d8d8d8;
+    }
+
+    .alert {
+        padding: 12px;
+        margin-bottom: 20px;
+        border-radius: 5px;
+        font-weight: 500;
+    }
+
+    .alert-success {
+        background: #d4edda;
+        color: #155724;
+        border: 1px solid #c3e6cb;
+    }
+
+    .alert-error {
+        background: #f8d7da;
+        color: #721c24;
+        border: 1px solid #f5c6cb;
+    }
+</style>
+{% endblock %}

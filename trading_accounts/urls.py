@@ -1,0 +1,102 @@
+from django.urls import path
+from .views import (
+    TradingAccountListView,
+    TradingAccountCreateView,
+    TradingAccountUpdateView,
+    TradingAccountDeleteView,
+    BrokerCredentialsView,
+    BrokerLoginView,
+    PortfolioDiscoveryView,
+    SyncJobProgressView,
+    SyncJobStatusView,
+    BrokerSyncView,
+    BrokerTransactionSyncView,
+    FullBrokerTransactionSyncView,
+    AllTransactionsView,
+    PortfolioTransactionsView,
+    AccountTransactionsRedirectView,
+    AllPositionsView,
+    CurrencyChartsView,
+)
+
+app_name = 'trading_accounts'
+
+urlpatterns = [
+    path('charts/', CurrencyChartsView.as_view(), name='currency_charts'),
+    path('positions/', AllPositionsView.as_view(), name='position_list'),
+    path(
+        'transactions/',
+        AllTransactionsView.as_view(),
+        name='transaction_list'
+    ),
+    path(
+        'portfolios/<int:portfolio_pk>/transactions/',
+        PortfolioTransactionsView.as_view(),
+        name='portfolio_transactions'
+    ),
+    path(
+        'trading-accounts/<int:account_pk>/transactions/',
+        AccountTransactionsRedirectView.as_view(),
+        name='account_transactions',
+    ),
+    path(
+        'trading-accounts/',
+        TradingAccountListView.as_view(),
+        name='account_list'
+    ),
+    path(
+        'trading-accounts/create/',
+        TradingAccountCreateView.as_view(),
+        name='account_create'
+    ),
+    path(
+        'trading-accounts/<int:pk>/edit/',
+        TradingAccountUpdateView.as_view(),
+        name='account_update'
+    ),
+    path(
+        'trading-accounts/<int:pk>/delete/',
+        TradingAccountDeleteView.as_view(),
+        name='account_delete'
+    ),
+    path(
+        'trading-accounts/<int:pk>/broker-credentials/',
+        BrokerCredentialsView.as_view(),
+        name='broker_credentials'
+    ),
+    path(
+        'trading-accounts/<int:pk>/broker-login/',
+        BrokerLoginView.as_view(),
+        name='broker_login'
+    ),
+    path(
+        'trading-accounts/<int:pk>/discover-portfolios/',
+        PortfolioDiscoveryView.as_view(),
+        name='discover_portfolios',
+    ),
+    path(
+        'sync-jobs/<int:pk>/',
+        SyncJobProgressView.as_view(),
+        name='sync_job_detail',
+    ),
+    path(
+        'sync-jobs/<int:pk>/status/',
+        SyncJobStatusView.as_view(),
+        name='sync_job_status',
+    ),
+    path(
+        'trading-accounts/<int:pk>/broker-sync/',
+        BrokerSyncView.as_view(),
+        name='broker_sync'
+    ),
+    path(
+        'trading-accounts/<int:pk>/transactions-sync/incremental/',
+        BrokerTransactionSyncView.as_view(),
+        name='broker_transaction_sync_incremental'
+    ),
+    path(
+        'trading-accounts/<int:pk>/transactions-sync/full/',
+        FullBrokerTransactionSyncView.as_view(),
+        name='broker_transaction_sync_full'
+    ),
+]

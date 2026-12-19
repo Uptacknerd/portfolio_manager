@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "portfolio-manager"
+version = "1.0.0"
+description = "Django application for managing investment portfolios and trading accounts."
+requires-python = ">=3.11"
+dependencies = [
+    "Django==5.2.20",
+    "cryptography>=44.0.0",
+    "python-dotenv==1.0.0",
+    "connectors-contract",
+    "degiro-api",
+    "boursedirect-api",
+    "etoro-api",
+    "investing-api",
+]
+
+[project.optional-dependencies]
+test = [
+    "pytest==7.4.3",
+    "pytest-django==4.7.0",
+    "pytest-cov==4.1.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["accounts*", "portfolio*", "trading_accounts*"]
+
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "portfolio.settings"
+python_files = ["tests.py", "test_*.py", "*_tests.py"]
+
+[tool.uv.sources]
+connectors-contract = { path = "packages/connectors/connector", editable = true }
+degiro-api = { path = "packages/connectors/degiro_api", editable = true }
+boursedirect-api = { path = "packages/connectors/boursedirect_api", editable = true }
+etoro-api = { path = "packages/connectors/etoro_api", editable = true }
+investing-api = { path = "packages/collectors/investing_api", editable = true }

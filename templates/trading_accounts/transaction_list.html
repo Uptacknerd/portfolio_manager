@@ -1,0 +1,167 @@
+{% extends "base.html" %}
+
+{% block title %}{{ page_title }} - Portfolio Manager{% endblock %}
+
+{% block content %}
+<div class="navbar">
+    <div class="navbar-content">
+        <h2>Portfolio Manager</h2>
+        {% include "partials/user_menu.html" %}
+    </div>
+
+    <form method="get" class="transaction-filters">
+        <label>Du <input type="date" name="date_from" value="{{ date_from }}"></label>
+        <label>Au <input type="date" name="date_to" value="{{ date_to }}"></label>
+        <label>Action / instrument <input type="search" name="instrument" value="{{ instrument_filter }}" placeholder="Identifiant instrument"></label>
+        {% if not account %}
+            <label>Compte
+                <select name="account_id">
+                    <option value="">Tous les comptes</option>
+                    {% for filter_account in filter_accounts %}
+                        <option value="{{ filter_account.pk }}"{% if account_filter == filter_account.pk|stringformat:'s' %} selected{% endif %}>{{ filter_account.name }}</option>
+                    {% endfor %}
+                </select>
+            </label>
+        {% endif %}
+        <label>Type
+            <select name="kind">
+                <option value="">Tous les types</option>
+                {% for value, label in transaction_kinds %}
+                    {% if value != 'OTHER' %}<option value="{{ value }}"{% if kind_filter == value %} selected{% endif %}>{{ label }}</option>{% endif %}
+                {% endfor %}
+            </select>
+        </label>
+        <button type="submit">Filtrer</button>
+        {% if date_from or date_to or instrument_filter or kind_filter or account_filter %}<a href="{% if portfolio %}{% url 'trading_accounts:portfolio_transactions' portfolio.pk %}{% else %}{% url 'trading_accounts:transaction_list' %}{% endif %}">Effacer les filtres</a>{% endif %}
+    </form>
+    {% if date_error %}<p class="filter-error">{{ date_error }}</p>{% endif %}
+</div>
+
+<main class="transactions-page">
+    <div class="page-heading">
+        <div>
+            <h1>{{ page_title }}</h1>
+            {% if portfolio %}
+                <p>{{ portfolio.account.platform_name }} · {{ portfolio.account.name }} · {{ portfolio.name }}</p>
+            {% else %}
+                <p>Transactions de tous vos comptes de trading</p>
+            {% endif %}
+        </div>
+        {% if account %}
+            <a class="button" href="{% url 'trading_accounts:account_list' %}">Retour aux comptes</a>
+        {% else %}
+            <a class="button" href="{% url 'trading_accounts:account_list' %}">Retour aux comptes</a>
+        {% endif %}
+    </div>
+
+    {% if transactions %}
+        <div class="table-scroll">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Date</th>
+                        {% if not account %}<th>Compte</th>{% endif %}
+                        <th>Type</th>
+                        <th>ID broker</th>
+                        <th>Instrument</th>
+                        <th>Place de marché</th>
+                        <th>Quantité</th>
+                        <th>Prix</th>
+                        <th>Devise</th>
+                        <th>Frais de change</th>
+                        <th>Taux de change</th>
+                        <th>Frais broker</th>
+                        <th>Devise des frais</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for transaction in transactions %}
+                        <tr>
+                            <td>{{ transaction.timestamp|date:"d/m/Y H:i:s" }}</td>
+                            {% if not account %}
+                                <td>
+                                    <a href="{% url 'trading_accounts:portfolio_transactions' transaction.portfolio_id %}">
+                                        {{ transaction.account.name }} · {{ transaction.portfolio.name }}
+                                    </a>
+                                </td>
+                            {% endif %}
+                            <td>{{ transaction.get_side_display }}</td>
+                            <td>{{ transaction.broker_transaction_id|default:"—" }}</td>
+                            <td>
+                                {% if transaction.instrument_name %}
+                                    {{ transaction.instrument_name }}
+                                {% else %}
+                                    {{ transaction.broker_instrument_id|default:"—" }}
+                                {% endif %}
+                            </td>
+                            <td>{{ transaction.instrument_market|default:"—" }}</td>
+                            <td>{{ transaction.quantity }}</td>
+                            <td>{{ transaction.price }}</td>
+                            <td>{{ transaction.currency }}</td>
+                            <td>{{ transaction.currency_exchange_fee|default:"—" }}</td>
+                            <td>{{ transaction.exchange_rate|default:"—" }}</td>
+                            <td>{{ transaction.broker_transaction_fee|default:"—" }}</td>
+                            <td>{{ transaction.broker_transaction_fee_currency|default:"—" }}</td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+
+        {% if is_paginated %}
+            <nav class="pagination" aria-label="Pagination">
+                {% if page_obj.has_previous %}
+                    <a href="?{% if pagination_query %}{{ pagination_query }}&amp;{% endif %}page={{ page_obj.previous_page_number }}">Précédent</a>
+                {% endif %}
+                <span>Page {{ page_obj.number }} / {{ page_obj.paginator.num_pages }}</span>
+                <form method="get" class="page-jump">
+                    {% if date_from %}<input type="hidden" name="date_from" value="{{ date_from }}">{% endif %}
+                    {% if date_to %}<input type="hidden" name="date_to" value="{{ date_to }}">{% endif %}
+                    {% if instrument_filter %}<input type="hidden" name="instrument" value="{{ instrument_filter }}">{% endif %}
+                    {% if kind_filter %}<input type="hidden" name="kind" value="{{ kind_filter }}">{% endif %}
+                    {% if account_filter %}<input type="hidden" name="account_id" value="{{ account_filter }}">{% endif %}
+                    <label for="page-number">Aller à</label>
+                    <input id="page-number" type="number" name="page" min="1" max="{{ page_obj.paginator.num_pages }}" value="{{ page_obj.number }}" required>
+                    <button type="submit">OK</button>
+                </form>
+                {% if page_obj.has_next %}
+                    <a href="?{% if pagination_query %}{{ pagination_query }}&amp;{% endif %}page={{ page_obj.next_page_number }}">Suivant</a>
+                {% endif %}
+            </nav>
+        {% endif %}
+    {% else %}
+        <div class="empty-state">
+            <h2>Aucune transaction enregistrée</h2>
+            <p>L'historique apparaîtra ici lorsque des transactions seront enregistrées pour {% if account %}ce compte{% else %}vos comptes{% endif %}.</p>
+        </div>
+    {% endif %}
+</main>
+
+<style>
+    .navbar { background: white; padding: 15px 0; box-shadow: 0 2px 5px rgba(0,0,0,.1); margin-bottom: 30px; }
+    .navbar-content { max-width: 1400px; margin: 0 auto; padding: 0 20px; display: flex; justify-content: space-between; align-items: center; }
+    .navbar a { color: #667eea; text-decoration: none; font-weight: 500; }
+    .transactions-page { background: white; border-radius: 10px; padding: 30px; box-shadow: 0 5px 20px rgba(0,0,0,.1); max-width: 1400px; margin: 0 auto; }
+    .page-heading { display: flex; justify-content: space-between; align-items: center; gap: 20px; margin-bottom: 24px; }
+    .page-heading h1 { margin: 0 0 8px; color: #333; }
+    .page-heading p { margin: 0; color: #666; }
+    .button, .pagination a { display: inline-block; padding: 9px 14px; border-radius: 5px; background: #667eea; color: white; text-decoration: none; }
+    .table-scroll { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; white-space: nowrap; }
+    th, td { padding: 12px 10px; border-bottom: 1px solid #e8e8e8; text-align: left; }
+    th { background: #f7f8fc; color: #444; }
+    td a { color: #5268d8; }
+    .pagination { display: flex; justify-content: center; align-items: center; gap: 18px; margin-top: 24px; }
+    .transaction-filters { display:flex; align-items:end; flex-wrap:wrap; gap:12px; margin:0 0 22px; padding:16px; background:#f7f8fc; border-radius:8px; }
+    .transaction-filters label, .page-jump label { display:grid; gap:5px; color:#444; font-size:13px; font-weight:600; }
+    .transaction-filters input, .transaction-filters select, .page-jump input { padding:8px; border:1px solid #ccd2df; border-radius:5px; font:inherit; }
+    .transaction-filters button, .page-jump button { border:0; border-radius:5px; padding:9px 14px; background:#667eea; color:white; font-weight:600; cursor:pointer; }
+    .transaction-filters a { color:#5268d8; }
+    .page-jump { display:flex; align-items:end; gap:6px; }
+    .page-jump input { width:76px; }
+    .filter-error { color:#b42318; margin:0 0 14px; }
+    .empty-state { padding: 55px 20px; text-align: center; color: #666; }
+    .empty-state h2 { color: #444; }
+    @media (max-width: 700px) { .page-heading { align-items: flex-start; flex-direction: column; } .transactions-page { padding: 20px 14px; } }
+</style>
+{% endblock %}

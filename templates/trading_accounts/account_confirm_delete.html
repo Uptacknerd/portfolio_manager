@@ -1,0 +1,185 @@
+{% extends "base.html" %}
+
+{% block title %}Supprimer Compte de Trading - Portfolio Manager{% endblock %}
+
+{% block content %}
+<div class="navbar">
+    <div class="navbar-content">
+        <h2>Portfolio Manager</h2>
+        {% include "partials/user_menu.html" %}
+    </div>
+</div>
+
+<div class="delete-container">
+    <div class="delete-warning">
+        <div class="warning-icon">⚠️</div>
+        <h1>Supprimer le compte de trading</h1>
+        <p class="warning-text">
+            Êtes-vous certain de vouloir supprimer le compte <strong>{{ object.name }}</strong>?
+        </p>
+        <p class="warning-info">
+            Cette action est <strong>irréversible</strong> et supprimera toutes les données associées à ce compte.
+        </p>
+
+        <div class="account-details">
+            <div class="detail-item">
+                <span class="detail-label">Nom du compte:</span>
+                <span class="detail-value">{{ object.name }}</span>
+            </div>
+            <div class="detail-item">
+                <span class="detail-label">Plateforme:</span>
+                <span class="detail-value">{{ object.platform_name }}</span>
+            </div>
+            <div class="detail-item">
+                <span class="detail-label">Créé le:</span>
+                <span class="detail-value">{{ object.created_at|date:"d/m/Y à H:i" }}</span>
+            </div>
+        </div>
+
+        <form method="post" class="delete-form">
+            {% csrf_token %}
+            <button type="submit" class="btn-confirm-delete">
+                🗑️ Oui, supprimer définitivement
+            </button>
+            <a href="{% url 'trading_accounts:account_list' %}" class="btn-cancel-delete">
+                ← Non, annuler
+            </a>
+        </form>
+    </div>
+</div>
+
+<style>
+    .navbar {
+        background: white;
+        padding: 15px 0;
+        box-shadow: 0 2px 5px rgba(0, 0, 0, 0.1);
+        margin-bottom: 30px;
+    }
+
+    .navbar-content {
+        max-width: 1200px;
+        margin: 0 auto;
+        padding: 0 20px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+    }
+
+    .navbar h2 {
+        color: #333;
+    }
+
+    .navbar a {
+        color: #667eea;
+        text-decoration: none;
+        font-weight: 500;
+    }
+
+    .delete-container {
+        background: white;
+        border-radius: 10px;
+        padding: 30px;
+        box-shadow: 0 5px 20px rgba(0, 0, 0, 0.1);
+        max-width: 500px;
+        margin: 0 auto;
+    }
+
+    .delete-warning {
+        text-align: center;
+    }
+
+    .warning-icon {
+        font-size: 48px;
+        margin-bottom: 20px;
+    }
+
+    .delete-warning h1 {
+        color: #e74c3c;
+        margin-bottom: 15px;
+        font-size: 24px;
+    }
+
+    .warning-text {
+        color: #333;
+        font-size: 16px;
+        margin-bottom: 10px;
+        line-height: 1.5;
+    }
+
+    .warning-info {
+        color: #e74c3c;
+        font-size: 14px;
+        font-weight: 600;
+        margin-bottom: 30px;
+        padding: 15px;
+        background: #ffe8e8;
+        border-radius: 5px;
+    }
+
+    .account-details {
+        background: #f8f9fa;
+        border-radius: 5px;
+        padding: 20px;
+        margin: 20px 0 30px;
+        text-align: left;
+    }
+
+    .detail-item {
+        display: flex;
+        justify-content: space-between;
+        padding: 8px 0;
+        border-bottom: 1px solid #eee;
+    }
+
+    .detail-item:last-child {
+        border-bottom: none;
+    }
+
+    .detail-label {
+        color: #666;
+        font-weight: 600;
+    }
+
+    .detail-value {
+        color: #333;
+        font-weight: 500;
+    }
+
+    .delete-form {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+    }
+
+    .btn-confirm-delete {
+        background: #e74c3c;
+        color: white;
+        padding: 12px;
+        border: none;
+        border-radius: 5px;
+        font-size: 14px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: background 0.2s;
+    }
+
+    .btn-confirm-delete:hover {
+        background: #c0392b;
+    }
+
+    .btn-cancel-delete {
+        background: #667eea;
+        color: white;
+        padding: 12px;
+        border-radius: 5px;
+        text-align: center;
+        text-decoration: none;
+        font-weight: 600;
+        transition: background 0.2s;
+    }
+
+    .btn-cancel-delete:hover {
+        background: #5568d3;
+    }
+</style>
+{% endblock %}

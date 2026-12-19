@@ -1,0 +1,965 @@
+import json
+import time
+from datetime import timedelta
+from decimal import Decimal, ROUND_HALF_UP
+from importlib import import_module
+
+from django import forms
+from django.contrib.auth.decorators import login_required
+from django.shortcuts import render, redirect, get_object_or_404
+from django.views.generic import ListView, CreateView, UpdateView, DeleteView, View
+from django.contrib.auth.mixins import LoginRequiredMixin
+from django.urls import reverse_lazy
+from django.contrib import messages
+from django.core.exceptions import ValidationError
+from django.http import HttpRequest, HttpResponseBase, JsonResponse
+from django.db.models import OuterRef, Q, Subquery
+from django.utils.http import url_has_allowed_host_and_scheme
+from django.utils import timezone
+from cryptography.fernet import InvalidToken
+
+from .models import (
+    BrokerInstrument, TradingAccount, TradingPortfolio, TradingTransaction,
+    TradingAccountSyncJob, Position,
+)
+from .encryption import decrypt_value, encrypt_value
+from .broker_service import (
+    LoginResult, login_to_broker, sync_positions, sync_transactions,
+    discover_boursedirect_portfolios, store_boursedirect_portfolios,
+    discover_degiro_portfolios, store_degiro_portfolios,
+    discover_etoro_portfolios, store_etoro_portfolios,
+)
+from .sync_jobs import enqueue_sync_job
+from setup_platforms import SupportedPlatform
+
+# Plateformes dont la découverte de portefeuilles est disponible.
+DISCOVERABLE_PLATFORMS = (
+    SupportedPlatform.BOURSE_DIRECT.code,
+    SupportedPlatform.DEGIRO.code,
+    SupportedPlatform.ETORO.code,
+)
+
+
+def _platform_capabilities(platform_code: str):
+    """Return connector capabilities for a platform, with a safe fallback.
+
+    Some clients (e.g. eToro, which authenticates with API keys) cannot be
+    instantiated without credentials, so fall back to conservative defaults.
+    """
+    try:
+        module = import_module(SupportedPlatform[platform_code].api_module)
+        client_type = next(
+            value for name, value in vars(module).items()
+            if name.endswith('Client') and isinstance(value, type)
+        )
+        return client_type().capabilities
+    except Exception:  # noqa: BLE001 - display-only fallback
+        from connectors_contract import Capabilities
+
+        return Capabilities()
+
+
+def _render_auth_challenge(request, account, result: LoginResult, return_to='login'):
+    if result.challenge_state:
+        request.session[f'broker_auth_challenge_{account.pk}'] = encrypt_value(
+            json.dumps({"created_at": time.time(), "state": result.challenge_state})
+        )
+    return render(request, 'trading_accounts/broker_login.html', {
+        'account': account,
+        'requires_2fa': result.requires_2fa,
+        'two_factor_methods': result.two_factor_methods or [],
+        'requires_captcha': result.requires_captcha,
+        'captcha_site_key': result.captcha_site_key,
+        'captcha_image_data': result.captcha_image_data,
+        'error_message': result.error_message,
+        'return_to': return_to,
+    })
+
+
+def _run_deferred_sync(request, account, return_to):
+    if return_to == 'positions':
+        result = sync_positions(account)
+    elif return_to == 'transactions_full':
+        result = sync_transactions(account, full_sync=True)
+    elif return_to == 'transactions_incremental':
+        result = sync_transactions(account, full_sync=False)
+    else:
+        messages.success(request, f"Connexion à {account.platform_name} réussie.")
+        return redirect('trading_accounts:account_list')
+
+    if result.success:
+        count = getattr(result, 'positions_synced', getattr(result, 'transactions_synced', 0))
+        label = 'position(s)' if return_to == 'positions' else 'transaction(s)'
+        messages.success(request, f"{count} {label} synchronisée(s).")
+    elif result.login_result and (result.login_result.requires_2fa or result.login_result.requires_captcha):
+        return _render_auth_challenge(request, account, result.login_result, return_to)
+    else:
+        messages.error(request, result.error_message or "Échec de la synchronisation.")
+    return redirect('trading_accounts:account_list')
+
+
+def _safe_origin_url(request):
+    referer = request.META.get('HTTP_REFERER', '')
+    if referer and url_has_allowed_host_and_scheme(
+        referer,
+        allowed_hosts={request.get_host()},
+        require_https=request.is_secure(),
+    ):
+        from urllib.parse import urlsplit
+        parsed = urlsplit(referer)
+        if parsed.path.startswith('/') and not parsed.path.startswith('//'):
+            return parsed.path + (f'?{parsed.query}' if parsed.query else '')
+    return str(reverse_lazy('trading_accounts:account_list'))
+
+
+def _enqueue_account_sync(request, account, kind):
+    if not account.has_credentials:
+        messages.error(request, "Configurez d'abord les identifiants broker.")
+        return redirect('trading_accounts:broker_credentials', pk=account.pk)
+    job = TradingAccountSyncJob.objects.create(
+        account=account,
+        kind=kind,
+        origin_url=_safe_origin_url(request),
+    )
+    enqueue_sync_job(job.pk)
+    return redirect('trading_accounts:sync_job_detail', pk=job.pk)
+
+
+class TradingAccountForm(forms.ModelForm):
+    """Formulaire pour créer/modifier un compte de trading."""
+    
+    class Meta:
+        model = TradingAccount
+        fields = ['name', 'platform', 'is_active']
+        widgets = {
+            'name': forms.TextInput(attrs={
+                'class': 'form-control',
+                'placeholder': 'Ex: Mon Binance, Trading Pro'
+            }),
+            'platform': forms.Select(attrs={
+                'class': 'form-control'
+            }),
+            'is_active': forms.CheckboxInput(attrs={
+                'class': 'form-check-input'
+            }),
+        }
+
+    def __init__(self, *args, **kwargs):
+        user = kwargs.pop('user', None)
+        super().__init__(*args, **kwargs)
+        if user is not None:
+            # The user field is excluded from the form, so set it before
+            # ModelForm runs model validation in is_valid().
+            self.instance.user = user
+        self.fields['platform'].choices = [
+            (platform.code, platform.display_name)
+            for platform in SupportedPlatform.available()
+        ]
+
+
+class TradingAccountListView(LoginRequiredMixin, ListView):
+    """Liste les comptes de trading de l'utilisateur."""
+    
+    model = TradingAccount
+    template_name = 'trading_accounts/account_list.html'
+    context_object_name = 'accounts'
+    login_url = 'login'
+    
+    def get_queryset(self):
+        """Retourner uniquement les comptes de l'utilisateur."""
+        return TradingAccount.objects.filter(
+            user=self.request.user
+        ).prefetch_related('portfolios')
+
+
+class AllTransactionsView(LoginRequiredMixin, ListView):
+    """Historique des transactions de tous les comptes de l'utilisateur."""
+
+    model = TradingTransaction
+    template_name = 'trading_accounts/transaction_list.html'
+    context_object_name = 'transactions'
+    paginate_by = 50
+    login_url = 'login'
+
+    def get_queryset(self):
+        queryset = TradingTransaction.objects.filter(
+            portfolio__account__user=self.request.user
+        ).select_related('portfolio', 'portfolio__account')
+        queryset = self.annotate_instrument(queryset)
+        queryset = self.filter_dates(queryset)
+        self.instrument_filter = self.request.GET.get('instrument', '').strip()[:100]
+        self.kind_filter = self.request.GET.get('kind', '').strip()
+        self.account_filter = self.request.GET.get('account_id', '').strip()
+        valid_kinds = {choice[0] for choice in TradingTransaction.Kind.choices}
+        if self.instrument_filter:
+            # Match either the broker's internal id or the instrument name.
+            queryset = queryset.filter(
+                Q(broker_instrument_id__icontains=self.instrument_filter)
+                | Q(instrument_name__icontains=self.instrument_filter)
+            )
+        if self.kind_filter in valid_kinds:
+            queryset = queryset.filter(kind=self.kind_filter)
+        else:
+            self.kind_filter = ''
+        if self.account_filter.isdigit():
+            queryset = queryset.filter(portfolio__account_id=self.account_filter)
+        else:
+            self.account_filter = ''
+        return queryset
+
+    def annotate_instrument(self, queryset):
+        """Attach the matching BrokerInstrument row (name + market) per transaction.
+
+        The join is on (platform, broker_instrument_id) so the same broker
+        id on different platforms never collides.
+        """
+        instrument = BrokerInstrument.objects.filter(
+            platform=OuterRef('portfolio__account__platform'),
+            broker_instrument_id=OuterRef('broker_instrument_id'),
+        )
+        return queryset.annotate(
+            instrument_name=Subquery(instrument.values('name')[:1]),
+            instrument_market=Subquery(instrument.values('market_name')[:1]),
+        )
+
+    def filter_dates(self, queryset):
+        from datetime import date
+        self.date_from = self.request.GET.get('date_from', '').strip()
+        self.date_to = self.request.GET.get('date_to', '').strip()
+        self.date_error = ''
+        try:
+            if self.date_from:
+                date.fromisoformat(self.date_from)
+                queryset = queryset.filter(timestamp__date__gte=self.date_from)
+            if self.date_to:
+                date.fromisoformat(self.date_to)
+                queryset = queryset.filter(timestamp__date__lte=self.date_to)
+            if self.date_from and self.date_to and self.date_from > self.date_to:
+                self.date_error = 'La date de début doit précéder la date de fin.'
+                return queryset.none()
+        except ValueError:
+            self.date_error = 'Format de date invalide.'
+            return queryset.none()
+        return queryset
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context['page_title'] = 'Historique de toutes les transactions'
+        context['account'] = None
+        context['date_from'] = getattr(self, 'date_from', '')
+        context['date_to'] = getattr(self, 'date_to', '')
+        context['date_error'] = getattr(self, 'date_error', '')
+        context['instrument_filter'] = getattr(self, 'instrument_filter', '')
+        context['kind_filter'] = getattr(self, 'kind_filter', '')
+        context['account_filter'] = getattr(self, 'account_filter', '')
+        context['filter_accounts'] = self.request.user.trading_accounts.all().order_by('name')
+        context['transaction_kinds'] = TradingTransaction.Kind.choices
+        query = self.request.GET.copy()
+        query.pop('page', None)
+        context['pagination_query'] = query.urlencode()
+        return context
+
+
+class AllPositionsView(LoginRequiredMixin, ListView):
+    """Positions courantes de l'utilisateur, regroupées par classe d'actif."""
+
+    model = Position
+    template_name = 'trading_accounts/position_list.html'
+    context_object_name = 'positions'
+
+    def get_queryset(self):
+        return Position.objects.filter(
+            portfolio__account__user=self.request.user
+        ).select_related('portfolio', 'portfolio__account')
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        groups = {'cash': [], 'stock': [], 'forex': [], 'crypto': []}
+        accounts = self.request.user.trading_accounts.all().order_by('name')
+        for account in accounts:
+            for currency, balance in (account.cash_balances or {}).items():
+                groups['cash'].append({
+                    'account': account, 'currency': currency,
+                    'amount': balance.get('total'),
+                    'snapshot_at': account.portfolio_snapshot_at,
+                })
+        for position in context['positions']:
+            text = f'{position.name} {position.ticker} {position.market}'.lower()
+            if any(word in text for word in ('bitcoin', 'ethereum', 'crypto', 'btc', 'eth')):
+                groups['crypto'].append(position)
+            elif '/' in position.ticker or any(word in text for word in ('forex', 'currency pair')):
+                groups['forex'].append(position)
+            else:
+                groups['stock'].append(position)
+        display_groups = {'cash': [], 'stock': [], 'forex': [], 'crypto': []}
+        capabilities_cache: dict = {}
+        for key, items in groups.items():
+            for item in items:
+                account = item['account'] if key == 'cash' else item.account
+                if account.platform not in capabilities_cache:
+                    capabilities_cache[account.platform] = _platform_capabilities(
+                        account.platform
+                    )
+                capabilities = capabilities_cache[account.platform]
+                decimals = capabilities.currency_decimal_places
+                quantum = Decimal(1).scaleb(-decimals)
+
+                def money(value):
+                    if value is None:
+                        return '—'
+                    rounded = Decimal(str(value)).quantize(quantum, rounding=ROUND_HALF_UP)
+                    return f'{rounded:.{decimals}f}'
+
+                if key == 'cash':
+                    item['amount_display'] = money(item['amount'])
+                else:
+                    item.quantity_display = (
+                        f'{item.quantity.quantize(Decimal("1"), rounding=ROUND_HALF_UP):.0f}'
+                        if not capabilities.fractional_positions else str(item.quantity)
+                    )
+                    item.current_price_display = money(item.current_price)
+                    item.market_value_display = money(item.market_value)
+                    item.unrealized_pl_display = money(item.unrealized_pl)
+                display_groups[key].append(item)
+        context['position_groups'] = display_groups
+        return context
+
+
+class CurrencyChartsView(LoginRequiredMixin, View):
+    """Graphiques de répartition des positions par devise."""
+
+    template_name = 'trading_accounts/currency_charts.html'
+
+    def get(self, request, *args, **kwargs):
+        from collections import defaultdict
+        from decimal import Decimal
+
+        positions = Position.objects.filter(portfolio__account__user=request.user)
+        grouped = defaultdict(lambda: {'count': 0, 'reported_value': Decimal('0'), 'valued_count': 0})
+        for position in positions:
+            currency = (position.currency or 'Inconnue').upper()
+            grouped[currency]['count'] += 1
+            if position.market_value is not None:
+                grouped[currency]['reported_value'] += position.market_value
+                grouped[currency]['valued_count'] += 1
+
+        data = [
+            {'currency': currency, **values, 'reported_value': float(values['reported_value'])}
+            for currency, values in sorted(grouped.items())
+        ]
+        return render(request, self.template_name, {'currency_data': data})
+
+
+class PortfolioTransactionsView(AllTransactionsView):
+    """Historique des transactions d'un portefeuille de l'utilisateur."""
+
+    def get_queryset(self):
+        portfolio = get_object_or_404(
+            TradingPortfolio.objects.select_related('account'),
+            pk=self.kwargs['portfolio_pk'],
+            account__user=self.request.user,
+        )
+        self.portfolio = portfolio
+        queryset = TradingTransaction.objects.filter(
+            portfolio=portfolio
+        ).select_related('portfolio', 'portfolio__account')
+        queryset = self.annotate_instrument(queryset)
+        queryset = self.filter_dates(queryset)
+        self.instrument_filter = self.request.GET.get('instrument', '').strip()[:100]
+        self.kind_filter = self.request.GET.get('kind', '').strip()
+        valid_kinds = {choice[0] for choice in TradingTransaction.Kind.choices}
+        if self.instrument_filter:
+            queryset = queryset.filter(
+                Q(broker_instrument_id__icontains=self.instrument_filter)
+                | Q(instrument_name__icontains=self.instrument_filter)
+            )
+        if self.kind_filter in valid_kinds:
+            queryset = queryset.filter(kind=self.kind_filter)
+        else:
+            self.kind_filter = ''
+        self.account_filter = ''
+        return queryset
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context['portfolio'] = self.portfolio
+        context['account'] = self.portfolio.account
+        context['page_title'] = f"Transactions — {self.portfolio.name}"
+        return context
+
+
+class AccountTransactionsRedirectView(LoginRequiredMixin, View):
+    """Redirect the old account-level URL to that account's first portfolio."""
+
+    def get(self, request: HttpRequest, account_pk: int) -> HttpResponseBase:
+        account = get_object_or_404(
+            TradingAccount, pk=account_pk, user=request.user
+        )
+        portfolio = account.portfolios.filter(is_active=True).first()
+        if portfolio is None:
+            messages.error(
+                request,
+                "Aucun portefeuille découvert pour ce compte. "
+                "Lancez la découverte des portefeuilles du broker.",
+            )
+            return redirect('trading_accounts:account_update', pk=account_pk)
+        return redirect(
+            'trading_accounts:portfolio_transactions', portfolio_pk=portfolio.pk
+        )
+
+
+class TradingAccountCreateView(LoginRequiredMixin, CreateView):
+    """Créer un nouveau compte de trading."""
+    
+    model = TradingAccount
+    form_class = TradingAccountForm
+    template_name = 'trading_accounts/account_form.html'
+    login_url = 'login'
+    success_url = reverse_lazy('trading_accounts:account_list')
+    
+    def get_form_kwargs(self):
+        """Fournir l'utilisateur courant au formulaire avant sa validation."""
+        kwargs = super().get_form_kwargs()
+        kwargs['user'] = self.request.user
+        return kwargs
+    
+    def form_valid(self, form):
+        """Valider et afficher un message de succès."""
+        form.instance.user = self.request.user
+        try:
+            form.instance.full_clean()
+        except ValidationError as e:
+            form.add_error(None, e.message)
+            return self.form_invalid(form)
+        
+        messages.success(self.request, f"Compte '{form.instance.name}' créé avec succès!")
+        return super().form_valid(form)
+
+
+class TradingAccountUpdateView(LoginRequiredMixin, UpdateView):
+    """Modifier un compte de trading."""
+    
+    model = TradingAccount
+    form_class = TradingAccountForm
+    template_name = 'trading_accounts/account_form.html'
+    login_url = 'login'
+    success_url = reverse_lazy('trading_accounts:account_list')
+    
+    def get_queryset(self):
+        """Autoriser uniquement l'utilisateur propriétaire."""
+        return TradingAccount.objects.filter(user=self.request.user)
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context['portfolios'] = self.object.portfolios.all()
+        return context
+    
+    def form_valid(self, form):
+        """Valider avant de sauvegarder."""
+        # S'assurer que l'utilisateur reste le même
+        form.instance.user = self.request.user
+        try:
+            form.instance.full_clean()
+        except ValidationError as e:
+            form.add_error(None, e.message)
+            return self.form_invalid(form)
+        
+        messages.success(self.request, f"Compte '{form.instance.name}' modifié avec succès!")
+        return super().form_valid(form)
+
+
+class TradingAccountDeleteView(LoginRequiredMixin, DeleteView):
+    """Supprimer un compte de trading."""
+    
+    model = TradingAccount
+    template_name = 'trading_accounts/account_confirm_delete.html'
+    login_url = 'login'
+    success_url = reverse_lazy('trading_accounts:account_list')
+    
+    def get_queryset(self):
+        """Autoriser uniquement l'utilisateur propriétaire."""
+        return TradingAccount.objects.filter(user=self.request.user)
+    
+    def delete(self, request, *args, **kwargs):
+        """Afficher un message de confirmation."""
+        account_name = self.get_object().name
+        messages.success(request, f"Compte '{account_name}' supprimé avec succès!")
+        return super().delete(request, *args, **kwargs)
+
+
+class BrokerCredentialsForm(forms.Form):
+    """Formulaire pour configurer les identifiants broker.
+
+    Pour eToro, l'API utilise deux clés statiques : ``broker_username``
+    stocke la clé API (``x-api-key``) et ``broker_password`` la clé
+    utilisateur (``x-user-key``).
+    """
+
+    ETORO_ENVIRONMENTS = (
+        ("real", "Compte réel"),
+        ("demo", "Compte démo"),
+    )
+
+    broker_username = forms.CharField(
+        max_length=255,
+        widget=forms.TextInput(attrs={
+            'class': 'form-control',
+            'placeholder': 'Identifiant fourni par le broker',
+        }),
+        label='Identifiant broker',
+    )
+    
+    password = forms.CharField(
+        widget=forms.PasswordInput(attrs={
+            'class': 'form-control',
+            'placeholder': 'Mot de passe broker'
+        }),
+        required=False,
+        help_text="Laissez vide pour conserver le mot de passe actuel"
+    )
+
+    etoro_environment = forms.ChoiceField(
+        choices=ETORO_ENVIRONMENTS,
+        initial="real",
+        required=False,
+        widget=forms.RadioSelect,
+        label="Environnement eToro",
+    )
+    
+    def __init__(self, *args, **kwargs):
+        self.instance = kwargs.pop('instance', None)
+        super().__init__(*args, **kwargs)
+        self.is_etoro = bool(self.instance and self.instance.platform == 'ETORO')
+        if self.is_etoro:
+            self.fields['broker_username'].label = 'Clé API eToro (x-api-key)'
+            self.fields['broker_username'].help_text = (
+                "Générée dans eToro → Paramètres → Trading → API Key Management"
+            )
+            self.fields['broker_username'].widget.attrs['placeholder'] = 'x-api-key'
+            self.fields['password'].label = 'Clé utilisateur eToro (x-user-key)'
+            self.fields['password'].widget = forms.PasswordInput(attrs={
+                'class': 'form-control',
+                'placeholder': 'x-user-key',
+            })
+            self.fields['password'].help_text = (
+                "Laissez vide pour conserver la clé actuelle"
+            )
+            self.fields['password'].required = False
+            if self.instance.session_token:
+                self.fields['etoro_environment'].initial = (
+                    'demo' if '"demo"' in self.instance.session_token else 'real'
+                )
+        if self.instance:
+            self.fields['broker_username'].initial = self.instance.broker_username
+    
+    def save(self, commit=True):
+        account = self.instance
+        if account is None:
+            raise ValueError("An account instance is required")
+        account.broker_username = self.cleaned_data.get('broker_username', '').strip()
+        password = self.cleaned_data.get('password')
+        if password:
+            account.broker_password = password
+        if not account.broker_username or not account.broker_password:
+            if self.is_etoro:
+                raise ValidationError(
+                    "La clé API et la clé utilisateur eToro sont obligatoires."
+                )
+            raise ValidationError("L'identifiant et le mot de passe du broker sont obligatoires.")
+        if self.is_etoro:
+            # eToro n'a pas de session broker : le champ session chiffré
+            # stocke l'environnement choisi (réel ou démo).
+            environment = self.cleaned_data.get('etoro_environment') or 'real'
+            account.session_token = json.dumps({"environment": environment})
+        if commit:
+            account.save()
+        return account
+
+
+class BrokerCredentialsView(LoginRequiredMixin, View):
+    """Configurer les identifiants broker sans lancer de connexion."""
+
+    template_name = 'trading_accounts/broker_credentials.html'
+
+    def get_account(self, request: HttpRequest, pk: int) -> TradingAccount:
+        return get_object_or_404(TradingAccount, pk=pk, user=request.user)
+
+    def get(self, request: HttpRequest, pk: int) -> HttpResponseBase:
+        account = self.get_account(request, pk)
+        form = BrokerCredentialsForm(instance=account)
+        return render(request, self.template_name, {
+            'account': account, 'form': form,
+            'continue_to': request.GET.get('continue_to', ''),
+        })
+
+    def post(self, request: HttpRequest, pk: int) -> HttpResponseBase:
+        account = self.get_account(request, pk)
+        form = BrokerCredentialsForm(request.POST, instance=account)
+        if form.is_valid():
+            try:
+                form.save()
+            except ValidationError as error:
+                form.add_error(None, error.message)
+            else:
+                messages.success(request, "Les identifiants du broker ont été enregistrés.")
+                if request.POST.get('continue_to') == 'discover_portfolios':
+                    return redirect(
+                        f"{reverse_lazy('trading_accounts:broker_login', args=[pk])}"
+                        "?return_to=discover_portfolios"
+                    )
+                return redirect('trading_accounts:account_list')
+        return render(request, self.template_name, {
+            'account': account, 'form': form,
+            'continue_to': request.POST.get('continue_to', ''),
+        })
+
+
+class PortfolioDiscoveryView(LoginRequiredMixin, View):
+    """Start broker login and portfolio discovery from account settings."""
+
+    def post(self, request: HttpRequest, pk: int) -> HttpResponseBase:
+        account = get_object_or_404(TradingAccount, pk=pk, user=request.user)
+        if account.platform not in DISCOVERABLE_PLATFORMS:
+            messages.error(request, "La découverte de portefeuilles n’est pas disponible pour ce broker.")
+            return redirect('trading_accounts:account_update', pk=pk)
+        if not account.has_credentials:
+            return redirect(
+                f"{reverse_lazy('trading_accounts:broker_credentials', args=[pk])}"
+                "?continue_to=discover_portfolios"
+            )
+        return redirect(
+            f"{reverse_lazy('trading_accounts:broker_login', args=[pk])}"
+            "?return_to=discover_portfolios"
+        )
+
+
+class BrokerLoginView(LoginRequiredMixin, View):
+    """Vue pour se connecter au broker et stocker la session."""
+    
+    template_name = 'trading_accounts/broker_login.html'
+    
+    def get(self, request: HttpRequest, pk: int) -> HttpResponseBase:
+        account = get_object_or_404(
+            TradingAccount, pk=pk, user=request.user
+        )
+        
+        if not account.has_credentials:
+            messages.error(
+                request,
+                "Configurez d'abord les identifiants broker pour ce compte."
+            )
+            destination = reverse_lazy('trading_accounts:broker_credentials', args=[pk])
+            if request.GET.get('return_to') == 'discover_portfolios':
+                destination = f"{destination}?continue_to=discover_portfolios"
+            return redirect(destination)
+        
+        return _render_auth_challenge(
+            request,
+            account,
+            LoginResult(success=False),
+            request.GET.get('return_to', 'login'),
+        )
+    
+    def post(self, request: HttpRequest, pk: int) -> HttpResponseBase:
+        account = get_object_or_404(
+            TradingAccount, pk=pk, user=request.user
+        )
+        
+        if not account.has_credentials:
+            messages.error(
+                request,
+                "Configurez d'abord les identifiants broker pour ce compte."
+            )
+            destination = reverse_lazy('trading_accounts:broker_credentials', args=[pk])
+            if request.POST.get('return_to') == 'discover_portfolios':
+                destination = f"{destination}?continue_to=discover_portfolios"
+            return redirect(destination)
+        
+        totp_code = request.POST.get('totp_code', '').strip()
+        sms_code = request.POST.get('sms_code', '').strip()
+        email_code = request.POST.get('email_code', '').strip()
+        in_app_approved = request.POST.get('in_app_approved') == '1'
+        captcha_solution = request.POST.get('captcha_solution', '').strip()
+        allowed_return_to = {
+            'login', 'positions', 'transactions_full', 'transactions_incremental',
+            'discover_portfolios',
+        }
+        return_to = request.POST.get('return_to', 'login')
+        if return_to not in allowed_return_to:
+            return_to = 'login'
+
+        challenge_session_key = f'broker_auth_challenge_{account.pk}'
+        encrypted_state = request.session.pop(challenge_session_key, None)
+        challenge_state = None
+        if encrypted_state:
+            try:
+                saved_challenge = json.loads(decrypt_value(encrypted_state))
+                if (
+                    isinstance(saved_challenge, dict)
+                    and time.time() - saved_challenge.get('created_at', 0) <= 600
+                ):
+                    challenge_state = saved_challenge.get('state')
+            except (InvalidToken, ValueError, TypeError, json.JSONDecodeError):
+                challenge_state = None
+
+        # Get password (either newly entered or stored)
+        password = account.broker_password
+        if not password:
+            messages.error(request, "Mot de passe broker requis.")
+            destination = reverse_lazy('trading_accounts:broker_credentials', args=[pk])
+            if return_to == 'discover_portfolios':
+                destination = f"{destination}?continue_to=discover_portfolios"
+            return redirect(destination)
+        
+        if return_to == 'discover_portfolios' and account.platform == SupportedPlatform.ETORO.code:
+            result = discover_etoro_portfolios(account)
+            if result.success:
+                count = store_etoro_portfolios(account, result.portfolios or [])
+                messages.success(request, f"{count} compte(s) eToro découvert(s).")
+                return redirect(f"{reverse_lazy('trading_accounts:account_update', args=[pk])}#portfolios")
+            messages.error(request, result.error_message or "Échec de la découverte des comptes eToro.")
+            return redirect(f"{reverse_lazy('trading_accounts:account_update', args=[pk])}#portfolios")
+
+        if return_to == 'discover_portfolios' and account.platform == SupportedPlatform.BOURSE_DIRECT.code:
+            method = 'email' if email_code else 'sms' if sms_code else 'totp'
+            result = discover_boursedirect_portfolios(
+                account,
+                challenge_state=challenge_state,
+                code=totp_code or sms_code or email_code or None,
+                method=method,
+            )
+            if result.login_result and result.login_result.requires_2fa:
+                return _render_auth_challenge(
+                    request, account, result.login_result, return_to
+                )
+            if result.success:
+                count = store_boursedirect_portfolios(account, result.portfolios or [])
+                messages.success(request, f"{count} portefeuille(s) découvert(s).")
+                return redirect(f"{reverse_lazy('trading_accounts:account_update', args=[pk])}#portfolios")
+            messages.error(request, result.error_message or "Échec de la découverte des portefeuilles.")
+            return redirect(f"{reverse_lazy('trading_accounts:account_update', args=[pk])}#portfolios")
+
+        if return_to == 'discover_portfolios' and account.platform == SupportedPlatform.DEGIRO.code:
+            result = discover_degiro_portfolios(
+                account,
+                totp_code=totp_code or None,
+                captcha_solution=captcha_solution or None,
+                challenge_state=challenge_state,
+                sms_code=sms_code or None,
+                in_app_approved=in_app_approved,
+            )
+            if result.login_result and (
+                result.login_result.requires_2fa or result.login_result.requires_captcha
+            ):
+                return _render_auth_challenge(
+                    request, account, result.login_result, return_to
+                )
+            if result.success:
+                count = store_degiro_portfolios(account, result.portfolios or [])
+                messages.success(request, f"{count} portefeuille(s) découvert(s).")
+                return redirect(f"{reverse_lazy('trading_accounts:account_update', args=[pk])}#portfolios")
+            messages.error(request, result.error_message or "Échec de la découverte des portefeuilles.")
+            return redirect(f"{reverse_lazy('trading_accounts:account_update', args=[pk])}#portfolios")
+
+        # Attempt DeGiro login for the existing login/synchronization flow.
+        result = login_to_broker(
+            account,
+            password,
+            totp_code or None,
+            captcha_solution or None,
+            challenge_state,
+            sms_code or None,
+            in_app_approved,
+        )
+        
+        if result.success:
+            request.session.pop(challenge_session_key, None)
+            return _run_deferred_sync(request, account, return_to)
+        
+        if result.requires_2fa or result.requires_captcha:
+            return _render_auth_challenge(request, account, result, return_to)
+        
+        messages.error(request, result.error_message or "Échec de connexion")
+        return _render_auth_challenge(request, account, result, return_to)
+
+
+class SyncJobProgressView(LoginRequiredMixin, View):
+    """Progress page and broker challenge handler for one sync job."""
+
+    def get_job(self, request, pk):
+        return get_object_or_404(
+            TradingAccountSyncJob.objects.select_related('account'),
+            pk=pk,
+            account__user=request.user,
+        )
+
+    def get(self, request: HttpRequest, pk: int) -> HttpResponseBase:
+        job = self.get_job(request, pk)
+        self.expire_challenge_if_needed(job)
+        return render(request, 'trading_accounts/sync_progress.html', {
+            'job': job,
+            'status_url': reverse_lazy('trading_accounts:sync_job_status', args=[job.pk]),
+            'challenge_methods': [job.challenge_method] if job.challenge_method else [],
+            'stages': [
+                {'code': code, 'label': label}
+                for code, label in TradingAccountSyncJob.Stage.choices
+            ],
+        })
+
+    def post(self, request: HttpRequest, pk: int) -> HttpResponseBase:
+        job = self.get_job(request, pk)
+        if request.POST.get('cancel') == '1':
+            job.status = TradingAccountSyncJob.Status.FAILED
+            job.progress_message = "Synchronisation annulée."
+            job.challenge_state = ''
+            job.finished_at = timezone.now()
+            job.save(update_fields=[
+                'status', 'progress_message', 'finished_at', '_challenge_state', 'updated_at'
+            ])
+            return redirect(job.origin_url)
+        self.expire_challenge_if_needed(job)
+        if job.status != TradingAccountSyncJob.Status.AWAITING_AUTH:
+            return redirect('trading_accounts:sync_job_detail', pk=job.pk)
+
+        try:
+            challenge_state = json.loads(job.challenge_state)
+        except (InvalidToken, ValueError, TypeError, json.JSONDecodeError):
+            challenge_state = None
+        if not isinstance(challenge_state, dict):
+            job.status = TradingAccountSyncJob.Status.FAILED
+            job.error_message = "Le défi d’authentification a expiré. Relancez la synchronisation."
+            job.finished_at = timezone.now()
+            job.challenge_state = ""
+            job.save(update_fields=[
+                'status', 'error_message', 'finished_at', '_challenge_state', 'updated_at'
+            ])
+            return redirect('trading_accounts:sync_job_detail', pk=job.pk)
+
+        result = login_to_broker(
+            job.account,
+            job.account.broker_password,
+            request.POST.get('totp_code', '').strip() or None,
+            request.POST.get('captcha_solution', '').strip() or None,
+            challenge_state,
+            request.POST.get('sms_code', '').strip() or None,
+            request.POST.get('in_app_approved') == '1',
+        )
+
+        if result.success:
+            job.status = TradingAccountSyncJob.Status.QUEUED
+            job.progress_message = "Authentification validée; reprise de la synchronisation…"
+            job.challenge_method = ''
+            job.challenge_state = ''
+            job.captcha_site_key = ''
+            job.captcha_image_data = ''
+            job.auth_error = ''
+            job.error_message = ''
+            job.save(update_fields=[
+                'status', 'progress_message', 'challenge_method', '_challenge_state',
+                'captcha_site_key', 'captcha_image_data', 'auth_error', 'error_message',
+                'updated_at',
+            ])
+            enqueue_sync_job(job.pk)
+            return redirect('trading_accounts:sync_job_detail', pk=job.pk)
+
+        if result.requires_2fa or result.requires_captcha:
+            job.status = TradingAccountSyncJob.Status.AWAITING_AUTH
+            job.auth_error = result.error_message or "Validation requise."
+            job.challenge_method = (
+                'captcha' if result.requires_captcha
+                else (result.two_factor_methods or [''])[0]
+            )
+            job.challenge_state = json.dumps(result.challenge_state or {})
+            job.captcha_site_key = result.captcha_site_key or ''
+            job.captcha_image_data = result.captcha_image_data or ''
+            job.save(update_fields=[
+                'status', 'auth_error', 'challenge_method', '_challenge_state',
+                'captcha_site_key', 'captcha_image_data', 'updated_at',
+            ])
+            return redirect('trading_accounts:sync_job_detail', pk=job.pk)
+
+        job.status = TradingAccountSyncJob.Status.FAILED
+        job.progress_message = "L’authentification a échoué."
+        job.error_message = result.error_message or "Impossible de se connecter au broker."
+        job.finished_at = timezone.now()
+        job.challenge_method = ''
+        job.challenge_state = ''
+        job.save(update_fields=[
+            'status', 'progress_message', 'error_message', 'finished_at',
+            'challenge_method', '_challenge_state', 'updated_at',
+        ])
+        return redirect('trading_accounts:sync_job_detail', pk=job.pk)
+
+    @staticmethod
+    def expire_challenge_if_needed(job):
+        if (
+            job.status == TradingAccountSyncJob.Status.AWAITING_AUTH
+            and timezone.now() - job.updated_at > timedelta(minutes=10)
+        ):
+            job.status = TradingAccountSyncJob.Status.FAILED
+            job.progress_message = "Le défi d’authentification a expiré."
+            job.error_message = "Relancez la synchronisation pour obtenir un nouveau défi."
+            job.challenge_state = ''
+            job.finished_at = timezone.now()
+            job.save(update_fields=[
+                'status', 'progress_message', 'error_message', 'finished_at',
+                '_challenge_state', 'updated_at',
+            ])
+
+
+class SyncJobStatusView(LoginRequiredMixin, View):
+    """JSON polling endpoint; never returns secrets or challenge answers."""
+
+    def get(self, request: HttpRequest, pk: int) -> JsonResponse:
+        job = get_object_or_404(
+            TradingAccountSyncJob,
+            pk=pk,
+            account__user=request.user,
+        )
+        return JsonResponse({
+            'status': job.status,
+            'stage': job.stage,
+            'progress_message': job.progress_message,
+            'progress_percent': job.progress_percent,
+            'error_message': job.error_message,
+            'positions_synced': job.positions_synced,
+            'transactions_synced': job.transactions_synced,
+            'origin_url': job.origin_url,
+        })
+
+
+class BrokerSyncView(LoginRequiredMixin, View):
+    """Vue pour synchroniser les positions depuis le broker."""
+    
+    def post(self, request: HttpRequest, pk: int) -> HttpResponseBase:
+        account = get_object_or_404(
+            TradingAccount, pk=pk, user=request.user
+        )
+        return _enqueue_account_sync(
+            request, account, TradingAccountSyncJob.Kind.POSITIONS
+        )
+
+
+class BrokerTransactionSyncView(LoginRequiredMixin, View):
+    """Synchroniser l'historique de transactions d'un compte."""
+
+    full_sync = False
+
+    def post(self, request: HttpRequest, pk: int) -> HttpResponseBase:
+        account = get_object_or_404(
+            TradingAccount,
+            pk=pk,
+            user=request.user,
+        )
+        kind = (
+            TradingAccountSyncJob.Kind.TRANSACTIONS_FULL
+            if self.full_sync
+            else TradingAccountSyncJob.Kind.TRANSACTIONS_INCREMENTAL
+        )
+        return _enqueue_account_sync(request, account, kind)
+
+
+class FullBrokerTransactionSyncView(BrokerTransactionSyncView):
+    """Récupérer l'historique complet des transactions du compte."""
+
+    full_sync = True

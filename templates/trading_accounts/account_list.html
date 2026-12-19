@@ -1,0 +1,408 @@
+{% extends "base.html" %}
+
+{% block title %}Gestion des Comptes de Trading - Portfolio Manager{% endblock %}
+
+{% block content %}
+<div class="navbar">
+    <div class="navbar-content">
+        <h2>Portfolio Manager</h2>
+        {% include "partials/user_menu.html" %}
+    </div>
+</div>
+
+<div class="dashboard">
+    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 30px;">
+        <h1>Comptes de Trading</h1>
+        <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+            <a href="{% url 'trading_accounts:position_list' %}" class="btn-small btn-edit">
+                Positions actuelles
+            </a>
+            <a href="{% url 'trading_accounts:transaction_list' %}" class="btn-small btn-edit">
+                Historique global
+            </a>
+            <a href="{% url 'trading_accounts:account_create' %}" class="btn-create">
+                ➕ Nouveau Compte
+            </a>
+        </div>
+    </div>
+
+    {% if messages %}
+        {% for message in messages %}
+            <div class="alert alert-{{ message.tags }}">
+                {{ message }}
+            </div>
+        {% endfor %}
+    {% endif %}
+
+    {% if accounts %}
+        <div class="table-responsive">
+            <table class="accounts-table">
+                <thead>
+                    <tr>
+                        <th>Nom du Compte</th>
+                        <th>Plateforme</th>
+                        <th>Statut</th>
+                        <th>Créé le</th>
+                        <th>Synchronisation des transactions</th>
+                        <th>Actions</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for account in accounts %}
+                        <tr>
+                            <td>
+                                <strong>{{ account.name }}</strong>
+                            </td>
+                            <td>
+                                <span class="badge">{{ account.platform_name }}</span>
+                            </td>
+                            <td>
+                                {% if account.is_active %}
+                                    <span class="status active">✓ Actif</span>
+                                {% else %}
+                                    <span class="status inactive">✗ Inactif</span>
+                                {% endif %}
+                                {% if account.has_valid_session %}
+                                    <br><small class="session-badge">🔐 Session active</small>
+                                {% elif account.has_credentials %}
+                                    <br><small class="no-session">Pas de session</small>
+                                {% endif %}
+                            </td>
+                            <td>
+                                {{ account.created_at|date:"d/m/Y" }}
+                            </td>
+                            <td>
+                                <div class="transaction-actions">
+                                    <form method="post" action="{% url 'trading_accounts:broker_transaction_sync_full' account.pk %}">
+                                        {% csrf_token %}
+                                        <button type="submit" class="btn-transaction-sync"
+                                            {% if account.platform != 'DEGIRO' and account.platform != 'ETORO' %}disabled{% endif %}
+                                            title="{% if account.platform == 'BOURSE_DIRECT' %}Le connecteur Bourse Direct ne prend pas encore en charge les transactions{% else %}Récupérer l'historique complet; une reconnexion sera demandée si nécessaire{% endif %}">
+                                            Synchronisation complète
+                                        </button>
+                                    </form>
+                                    <form method="post" action="{% url 'trading_accounts:broker_transaction_sync_incremental' account.pk %}">
+                                        {% csrf_token %}
+                                        <button type="submit" class="btn-transaction-sync btn-incremental"
+                                            {% if account.platform != 'DEGIRO' and account.platform != 'ETORO' %}disabled{% endif %}
+                                            title="{% if account.platform == 'BOURSE_DIRECT' %}Le connecteur Bourse Direct ne prend pas encore en charge les transactions{% else %}Récupérer les transactions depuis la dernière date connue{% endif %}">
+                                            Synchronisation incrémentale
+                                        </button>
+                                    </form>
+                                    {% if not account.has_valid_session and account.platform == 'DEGIRO' %}
+                                        <small>La synchronisation tentera une reconnexion si nécessaire.</small>
+                                    {% elif account.platform == 'ETORO' %}
+                                        <small>Authentification par clés API : aucune session requise.</small>
+                                    {% elif account.platform == 'BOURSE_DIRECT' %}
+                                        <small>Transactions non prises en charge par ce connecteur.</small>
+                                    {% endif %}
+                                </div>
+                            </td>
+                            <td>
+                                <div class="actions">
+                                    {% if account.has_credentials %}
+                                        <form method="post" action="{% url 'trading_accounts:broker_sync' account.pk %}" style="display:inline;">
+                                            {% csrf_token %}
+                                            <button type="submit" class="btn-small btn-sync" title="Synchroniser les positions; reconnexion si nécessaire">
+                                                🔄 Sync
+                                            </button>
+                                        </form>
+                                        <a href="{% url 'trading_accounts:broker_login' account.pk %}" class="btn-small btn-login" title="Se connecter au broker">
+                                            🔐 Login
+                                        </a>
+                                    {% endif %}
+                                    <a href="{% url 'trading_accounts:broker_credentials' account.pk %}" class="btn-small btn-login" title="Configurer les identifiants broker">
+                                        ⚙️ Config
+                                    </a>
+                                    <a href="{% url 'trading_accounts:account_update' account.pk %}" class="btn-small btn-edit">
+                                        ✏️ Modifier
+                                    </a>
+                                    <a href="{% url 'trading_accounts:account_delete' account.pk %}" class="btn-small btn-delete">
+                                        🗑️ Supprimer
+                                    </a>
+                                </div>
+                            </td>
+                        </tr>
+                        {% for portfolio in account.portfolios.all %}
+                            <tr class="portfolio-row">
+                                <td colspan="4">↳ {{ portfolio.name }}{% if portfolio.account_type %} · {{ portfolio.account_type }}{% endif %}{% if portfolio.broker_portfolio_id %} · {{ portfolio.broker_portfolio_id }}{% endif %}</td>
+                                <td colspan="2">
+                                    <a href="{% url 'trading_accounts:portfolio_transactions' portfolio.pk %}" class="btn-small btn-edit">Transactions</a>
+                                </td>
+                            </tr>
+                        {% endfor %}
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    {% else %}
+        <div class="empty-state">
+            <p>Aucun compte de trading configuré.</p>
+            <a href="{% url 'trading_accounts:account_create' %}" class="btn-primary">
+                Créer le premier compte
+            </a>
+        </div>
+    {% endif %}
+
+    <div style="margin-top: 30px;">
+        <a href="{% url 'dashboard' %}" class="btn-logout" style="background: #667eea;">
+            ← Retour au Tableau de Bord
+        </a>
+    </div>
+</div>
+
+<style>
+    .navbar {
+        background: white;
+        padding: 15px 0;
+        box-shadow: 0 2px 5px rgba(0, 0, 0, 0.1);
+        margin-bottom: 30px;
+    }
+
+    .navbar-content {
+        max-width: 1200px;
+        margin: 0 auto;
+        padding: 0 20px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+    }
+
+    .navbar h2 {
+        color: #333;
+    }
+
+    .navbar a {
+        color: #667eea;
+        text-decoration: none;
+        font-weight: 500;
+    }
+
+    .navbar a:hover {
+        text-decoration: underline;
+    }
+
+    .dashboard {
+        background: white;
+        border-radius: 10px;
+        padding: 30px;
+        box-shadow: 0 5px 20px rgba(0, 0, 0, 0.1);
+        max-width: 1200px;
+        margin: 0 auto;
+    }
+
+    .dashboard h1 {
+        color: #333;
+        margin-bottom: 0;
+    }
+
+    .btn-create {
+        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+        color: white;
+        padding: 10px 20px;
+        border-radius: 5px;
+        text-decoration: none;
+        font-weight: 600;
+        display: inline-block;
+        transition: transform 0.2s;
+    }
+
+    .btn-create:hover {
+        transform: translateY(-2px);
+        box-shadow: 0 5px 15px rgba(102, 126, 234, 0.4);
+    }
+
+    .table-responsive {
+        overflow-x: auto;
+        margin-top: 20px;
+    }
+
+    .accounts-table {
+        width: 100%;
+        border-collapse: collapse;
+        margin-top: 20px;
+    }
+
+    .accounts-table thead {
+        background: #f8f9fa;
+        border-bottom: 2px solid #ddd;
+    }
+
+    .accounts-table th {
+        padding: 12px;
+        text-align: left;
+        font-weight: 600;
+        color: #333;
+    }
+
+    .accounts-table td {
+        padding: 12px;
+        border-bottom: 1px solid #eee;
+    }
+
+    .accounts-table tbody tr:hover {
+        background: #f9f9f9;
+    }
+
+    .badge {
+        background: #e8f0ff;
+        color: #667eea;
+        padding: 4px 8px;
+        border-radius: 3px;
+        font-size: 12px;
+        font-weight: 600;
+    }
+
+    .status {
+        padding: 4px 8px;
+        border-radius: 3px;
+        font-size: 12px;
+        font-weight: 600;
+    }
+
+    .status.active {
+        background: #d4edda;
+        color: #155724;
+    }
+
+    .status.inactive {
+        background: #f8d7da;
+        color: #721c24;
+    }
+
+    .session-badge {
+        color: #2e7d32;
+        font-size: 11px;
+    }
+
+    .no-session {
+        color: #999;
+        font-size: 11px;
+    }
+
+    .actions {
+        display: flex;
+        gap: 8px;
+    }
+
+    .btn-small {
+        padding: 6px 10px;
+        border-radius: 3px;
+        text-decoration: none;
+        font-size: 12px;
+        font-weight: 600;
+        display: inline-block;
+        transition: all 0.2s;
+    }
+
+    .btn-edit {
+        background: #e8f0ff;
+        color: #667eea;
+    }
+
+    .btn-edit:hover {
+        background: #667eea;
+        color: white;
+    }
+
+    .btn-delete {
+        background: #ffe8e8;
+        color: #e74c3c;
+    }
+
+    .btn-delete:hover {
+        background: #e74c3c;
+        color: white;
+    }
+
+    .btn-login {
+        background: #e8f5e9;
+        color: #2e7d32;
+    }
+
+    .btn-login:hover {
+        background: #2e7d32;
+        color: white;
+    }
+
+    .btn-sync {
+        background: #fff3e0;
+        color: #e65100;
+        border: none;
+        cursor: pointer;
+        font-family: inherit;
+    }
+
+    .btn-sync:hover {
+        background: #e65100;
+        color: white;
+    }
+
+    .transaction-actions { display: grid; gap: 7px; min-width: 230px; }
+    .transaction-actions form { margin: 0; }
+    .transaction-actions small { color: #777; font-size: 11px; }
+    .btn-transaction-sync { width: 100%; padding: 8px 10px; border: 0; border-radius: 4px; background: #e65100; color: white; font: inherit; font-size: 12px; font-weight: 700; cursor: pointer; white-space: nowrap; }
+    .btn-transaction-sync.btn-incremental { background: #5268d8; }
+    .btn-transaction-sync:disabled { background: #737b8c; color: white; opacity: 1; cursor: not-allowed; }
+
+    .empty-state {
+        text-align: center;
+        padding: 60px 20px;
+        color: #666;
+    }
+
+    .empty-state p {
+        font-size: 16px;
+        margin-bottom: 20px;
+    }
+
+    .btn-primary {
+        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+        color: white;
+        padding: 12px 30px;
+        border-radius: 5px;
+        text-decoration: none;
+        font-weight: 600;
+        display: inline-block;
+        transition: transform 0.2s;
+    }
+
+    .btn-primary:hover {
+        transform: translateY(-2px);
+        box-shadow: 0 5px 15px rgba(102, 126, 234, 0.4);
+    }
+
+    .btn-logout {
+        background: #667eea;
+        color: white;
+        padding: 10px 20px;
+        border-radius: 5px;
+        text-decoration: none;
+        display: inline-block;
+        font-weight: 600;
+    }
+
+    .btn-logout:hover {
+        background: #5568d3;
+    }
+
+    .alert {
+        padding: 12px;
+        margin-bottom: 20px;
+        border-radius: 5px;
+        font-weight: 500;
+    }
+
+    .alert-success {
+        background: #d4edda;
+        color: #155724;
+        border: 1px solid #c3e6cb;
+    }
+
+    .alert-error {
+        background: #f8d7da;
+        color: #721c24;
+        border: 1px solid #f5c6cb;
+    }
+</style>
+{% endblock %}

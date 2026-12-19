@@ -1,0 +1,97 @@
+{% extends "base.html" %}
+
+{% block title %}Configuration initiale - Portfolio Manager{% endblock %}
+
+{% block content %}
+<div class="container" style="max-width: 520px;">
+    <h1>Configuration initiale</h1>
+
+    <div class="info" style="margin: 0 0 24px;">
+        <p>Étape {{ step }} sur 3</p>
+    </div>
+
+    {% if status.error %}
+        <div class="error">{{ status.error }}</div>
+    {% endif %}
+
+    {% if step == 1 %}
+        <p style="color:#555; margin-bottom:20px;">
+            La base de données doit être initialisée avant de continuer.
+        </p>
+        {% if migrations_applied %}
+            <p style="color:#27ae60; margin-bottom:20px;">✓ Migrations déjà appliquées.</p>
+            <form method="post">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="migrate">
+                <button type="submit">Continuer</button>
+            </form>
+        {% else %}
+            <form method="post">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="migrate">
+                <button type="submit">Initialiser la base de données</button>
+            </form>
+        {% endif %}
+
+    {% elif step == 2 %}
+        <p style="color:#555; margin-bottom:20px;">
+            Créez le compte administrateur qui vous servira à vous connecter
+            et à administrer l'application.
+        </p>
+        <form method="post">
+            {% csrf_token %}
+            <input type="hidden" name="action" value="create_admin">
+
+            <div class="form-group">
+                <label for="id_username">Identifiant</label>
+                <input type="text" id="id_username" name="username"
+                       value="{{ form_data.username|default:'' }}" required autofocus>
+            </div>
+
+            <div class="form-group">
+                <label for="id_email">Adresse e-mail (facultatif)</label>
+                <input type="text" id="id_email" name="email"
+                       value="{{ form_data.email|default:'' }}">
+            </div>
+
+            <div class="form-group">
+                <label for="id_password">Mot de passe</label>
+                <input type="password" id="id_password" name="password"
+                       minlength="8" required>
+            </div>
+
+            <div class="form-group">
+                <label for="id_password_confirm">Confirmer le mot de passe</label>
+                <input type="password" id="id_password_confirm" name="password_confirm"
+                       minlength="8" required>
+            </div>
+
+            <button type="submit">Créer le compte administrateur</button>
+        </form>
+
+    {% elif step == 3 %}
+        <p style="color:#555; margin-bottom:20px;">
+            Compte administrateur créé. Voici les plateformes de trading
+            détectées sur ce serveur :
+        </p>
+        <ul style="list-style:none; margin-bottom:24px;">
+            {% for platform in platforms %}
+                <li style="padding:10px 0; border-bottom:1px solid #eee;">
+                    <strong>{{ platform.display_name }}</strong>
+                    {% if platform.available %}
+                        <span style="color:#27ae60;">✓ connecteur installé</span>
+                    {% else %}
+                        <span style="color:#999;">— connecteur non installé</span>
+                    {% endif %}
+                    <br><small style="color:#777;">{{ platform.description }}</small>
+                </li>
+            {% endfor %}
+        </ul>
+        <form method="post">
+            {% csrf_token %}
+            <input type="hidden" name="action" value="finish">
+            <button type="submit">Terminer la configuration</button>
+        </form>
+    {% endif %}
+</div>
+{% endblock %}

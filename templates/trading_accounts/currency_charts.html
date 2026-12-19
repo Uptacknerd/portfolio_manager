@@ -1,0 +1,38 @@
+{% extends 'base.html' %}
+{% block title %}Graphiques par devise — Portfolio Manager{% endblock %}
+{% block content %}
+<div class="navbar">
+  <div class="navbar-content">
+    <h2>Portfolio Manager</h2>
+    <div style="display:flex;align-items:center;gap:20px;flex-wrap:wrap">
+      <a href="{% url 'dashboard' %}" style="font-weight:600">← Tableau de bord</a>
+      {% include 'partials/user_menu.html' %}
+    </div>
+  </div>
+</div>
+<main class="dashboard" style="max-width:1000px">
+  <h1>Devise d’exposition</h1>
+  <p class="note">La devise d’exposition correspond à la devise du marché économique principal de la société. Elle coïncide généralement avec la devise du marché principal de l’action, mais il existe des exceptions.</p>
+  {% if currency_data %}
+  <h2>Positions et valeurs déclarées par devise de cotation</h2>
+  <p class="note">Les valeurs sont regroupées dans leur devise d’origine et ne sont pas converties. Elles ne sont donc pas comparables entre devises.</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Devise</th><th>Positions</th><th>Valeur renseignée</th></tr></thead>
+    <tbody>{% for item in currency_data %}
+      <tr><td>{{ item.currency }}</td><td>{{ item.count }}</td><td>{{ item.reported_value|floatformat:2 }} {{ item.currency }}{% if item.valued_count != item.count %} <small>({{ item.valued_count }}/{{ item.count }} valorisée(s))</small>{% endif %}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% else %}
+  <div class="empty">Aucune position disponible. Synchronisez vos comptes pour afficher la répartition.</div>
+  {% endif %}
+</main>
+<style>
+  .dashboard h2 { margin:20px 0 10px; color:#333; }
+  .note { color:#666; margin-bottom:16px; }
+  .table-wrap { overflow-x:auto; }
+  table { width:100%; border-collapse:collapse; text-align:left; }
+  th, td { padding:12px; border-bottom:1px solid #e8eaed; }
+  th { color:#555; }
+  .empty { margin-top:24px; padding:24px; background:#f7f8fa; border-radius:8px; color:#666; }
+</style>
+{% endblock %}

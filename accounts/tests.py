@@ -1,0 +1,251 @@
+from django.contrib.auth import get_user_model
+from django.test import TestCase, modify_settings
+from django.urls import reverse
+
+from accounts.setup_state import is_setup_needed
+
+
+@modify_settings(MIDDLEWARE={"remove": "accounts.middleware.SetupWizardMiddleware"})
+class AuthenticationViewTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = get_user_model().objects.create_user(
+            username="portfolio-user",
+            password="secure-test-password",
+        )
+
+    def test_login_page_uses_custom_template(self):
+        response = self.client.get(reverse("login"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, "accounts/login.html")
+        self.assertContains(response, "Connexion")
+        self.assertIn("form", response.context)
+
+    def test_valid_credentials_log_in_and_redirect_to_configured_destination(self):
+        response = self.client.post(
+            reverse("login"),
+            {"username": "portfolio-user", "password": "secure-test-password"},
+        )
+
+        self.assertRedirects(
+            response,
+            reverse("trading_accounts:account_list"),
+            fetch_redirect_response=False,
+        )
+        self.assertEqual(
+            int(self.client.session["_auth_user_id"]),
+            self.user.pk,
+        )
+
+    def test_invalid_credentials_keep_user_logged_out(self):
+        response = self.client.post(
+            reverse("login"),
+            {"username": "portfolio-user", "password": "incorrect-password"},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.context["form"].non_field_errors())
+        self.assertNotIn("_auth_user_id", self.client.session)
+
+    def test_authenticated_user_is_redirected_away_from_login(self):
+        self.client.force_login(self.user)
+
+        response = self.client.get(reverse("login"))
+
+        self.assertRedirects(
+            response,
+            reverse("trading_accounts:account_list"),
+            fetch_redirect_response=False,
+        )
+
+    def test_external_next_url_is_not_used_after_login(self):
+        response = self.client.post(
+            f"{reverse('login')}?next=https://example.invalid/",
+            {"username": "portfolio-user", "password": "secure-test-password"},
+        )
+
+        self.assertRedirects(
+            response,
+            reverse("trading_accounts:account_list"),
+            fetch_redirect_response=False,
+        )
+
+    def test_authenticated_non_staff_user_leaving_admin_login_is_redirected_to_accounts(self):
+        self.client.force_login(self.user)
+
+        response = self.client.get("/admin/login/?next=/admin/")
+
+        self.assertRedirects(
+            response,
+            reverse("trading_accounts:account_list"),
+            fetch_redirect_response=False,
+        )
+
+    def test_dashboard_requires_authentication(self):
+        response = self.client.get(reverse("dashboard"))
+
+        self.assertRedirects(
+            response,
+            f"{reverse('login')}?next={reverse('dashboard')}",
+        )
+
+    def test_dashboard_displays_authenticated_username(self):
+        self.client.force_login(self.user)
+
+        response = self.client.get(reverse("dashboard"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, "accounts/dashboard.html")
+        self.assertContains(response, "Bienvenue, portfolio-user!")
+
+    def test_logout_clears_session_and_redirects_to_login(self):
+        self.client.force_login(self.user)
+
+        response = self.client.post(reverse("logout"))
+
+        self.assertRedirects(response, reverse("login"))
+        self.assertNotIn("_auth_user_id", self.client.session)
+
+    def test_root_redirects_to_login(self):
+        response = self.client.get("/")
+
+        self.assertRedirects(response, reverse("login"), fetch_redirect_response=False)
+
+
+@modify_settings(MIDDLEWARE={"remove": "accounts.middleware.SetupWizardMiddleware"})
+class AdminUserListTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.superuser = get_user_model().objects.create_superuser(
+            username="admin",
+            email="admin@example.com",
+            password="secure-admin-password",
+        )
+
+    def test_admin_user_changelist_renders(self):
+        self.client.force_login(self.superuser)
+
+        response = self.client.get(reverse("admin:auth_user_changelist"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Utilisateur")
+
+    def test_staff_user_keeps_access_to_admin_login_destination(self):
+        self.client.force_login(self.superuser)
+
+        response = self.client.get("/admin/login/?next=/admin/")
+
+        self.assertRedirects(
+            response,
+            reverse("admin:index"),
+            fetch_redirect_response=False,
+        )
+
+
+class SetupWizardTests(TestCase):
+    """Le tunnel de configuration s'impose tant qu'aucun superutilisateur n'existe."""
+
+    def test_setup_not_needed_once_superuser_exists(self):
+        get_user_model().objects.create_superuser(
+            username="admin",
+            email="admin@example.com",
+            password="secure-admin-password",
+        )
+        self.assertFalse(is_setup_needed())
+
+    def test_setup_needed_without_superuser(self):
+        get_user_model().objects.create_user(
+            username="regular", password="secure-test-password"
+        )
+        self.assertTrue(is_setup_needed())
+
+    def test_middleware_redirects_to_wizard_before_setup(self):
+        response = self.client.get(reverse("login"))
+        self.assertRedirects(response, reverse("setup_wizard"))
+
+    def test_middleware_redirects_admin_and_root_before_setup(self):
+        for path in ("/admin/", "/"):
+            with self.subTest(path=path):
+                response = self.client.get(path)
+                self.assertRedirects(response, reverse("setup_wizard"))
+
+    def test_wizard_step_one_offers_migration(self):
+        response = self.client.get(reverse("setup_wizard"))
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, "accounts/setup_wizard.html")
+        self.assertEqual(response.context["step"], 1)
+
+    def test_wizard_runs_migrations_and_advances_to_admin_step(self):
+        response = self.client.post(
+            reverse("setup_wizard"), {"action": "migrate"}
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["step"], 2)
+
+    def test_wizard_creates_admin_and_shows_platforms(self):
+        self.client.post(reverse("setup_wizard"), {"action": "migrate"})
+        response = self.client.post(
+            reverse("setup_wizard"),
+            {
+                "action": "create_admin",
+                "username": "first-admin",
+                "email": "admin@example.com",
+                "password": "secure-wizard-password",
+                "password_confirm": "secure-wizard-password",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["step"], 3)
+        admin_user = get_user_model().objects.get(username="first-admin")
+        self.assertTrue(admin_user.is_superuser)
+        self.assertTrue(
+            any(p["code"] == "DEGIRO" for p in response.context["platforms"])
+        )
+
+    def test_wizard_rejects_mismatched_passwords(self):
+        self.client.post(reverse("setup_wizard"), {"action": "migrate"})
+        response = self.client.post(
+            reverse("setup_wizard"),
+            {
+                "action": "create_admin",
+                "username": "first-admin",
+                "password": "secure-wizard-password",
+                "password_confirm": "different-password",
+            },
+        )
+        self.assertEqual(response.context["step"], 2)
+        self.assertIn("ne correspondent pas", response.context["status"]["error"])
+        self.assertFalse(
+            get_user_model().objects.filter(username="first-admin").exists()
+        )
+
+    def test_finish_redirects_to_login_and_unlocks_application(self):
+        self.client.post(reverse("setup_wizard"), {"action": "migrate"})
+        self.client.post(
+            reverse("setup_wizard"),
+            {
+                "action": "create_admin",
+                "username": "first-admin",
+                "password": "secure-wizard-password",
+                "password_confirm": "secure-wizard-password",
+            },
+        )
+        response = self.client.post(reverse("setup_wizard"), {"action": "finish"})
+        self.assertRedirects(response, reverse("login"))
+        self.assertFalse(is_setup_needed())
+        # L'application est de nouveau accessible sans redirection.
+        self.assertEqual(self.client.get(reverse("login")).status_code, 200)
+
+    def test_wizard_redirects_to_app_once_setup_is_done(self):
+        get_user_model().objects.create_superuser(
+            username="admin",
+            email="admin@example.com",
+            password="secure-admin-password",
+        )
+        response = self.client.get(reverse("setup_wizard"))
+        self.assertRedirects(
+            response,
+            reverse("trading_accounts:account_list"),
+            fetch_redirect_response=False,
+        )

@@ -1,0 +1,1395 @@
+"""Broker service layer: login, session management, and portfolio sync.
+
+This module bridges the Django models with the degiro_api client library.
+Broker calls run asynchronously; their results are saved by the synchronous
+service wrappers after the network requests finish.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import asyncio
+import base64
+import re
+from dataclasses import dataclass
+from decimal import Decimal
+from datetime import date, timedelta
+from typing import Any
+
+from django.utils import timezone
+from django.utils.dateparse import parse_datetime
+from django.db.models import Max
+from cryptography.fernet import InvalidToken
+
+from degiro_api import DegiroClient
+from degiro_api.cash_classification import CashMovementKind, classify_cash_movement
+from degiro_api.exceptions import (
+    DegiroError,
+    BadCredentialsError,
+    TotpRequiredError,
+    SmsRequiredError,
+    InAppTotpRequiredError,
+    CaptchaRequiredError,
+    AccountBlockedError,
+    SessionExpiredError,
+)
+from degiro_api.models import Session
+
+from setup_platforms import SupportedPlatform
+from .models import (
+    BrokerInstrument,
+    CashMovementRecord,
+    TradingAccount,
+    TradingPortfolio,
+    Position,
+    TradingTransaction,
+)
+
+logger = logging.getLogger(__name__)
+
+# Default session duration (Degiro sessions typically last ~30 min idle)
+DEFAULT_SESSION_DURATION = timedelta(minutes=30)
+
+
+@dataclass
+class LoginResult:
+    """Result of a broker login attempt."""
+    success: bool
+    requires_2fa: bool = False
+    requires_captcha: bool = False
+    two_factor_methods: list[str] | None = None
+    captcha_site_key: str | None = None
+    captcha_image_data: str | None = None
+    error_message: str | None = None
+    session: Session | None = None
+    challenge_state: dict[str, Any] | None = None
+
+
+@dataclass
+class SyncResult:
+    """Result of a portfolio sync operation."""
+    success: bool
+    positions_synced: int = 0
+    error_message: str | None = None
+    login_result: LoginResult | None = None
+
+
+@dataclass
+class TransactionSyncResult:
+    """Result of a complete or incremental transaction synchronization."""
+
+    success: bool
+    transactions_synced: int = 0
+    error_message: str | None = None
+    login_result: LoginResult | None = None
+
+
+@dataclass
+class PortfolioDiscoveryResult:
+    """Result of discovering portfolios from an authenticated broker account."""
+
+    success: bool
+    portfolios: list[Any] | None = None
+    login_result: LoginResult | None = None
+    error_message: str | None = None
+
+
+async def _async_discover_boursedirect_portfolios(
+    account: TradingAccount,
+    challenge_state: dict[str, Any] | None = None,
+    code: str | None = None,
+    method: str = "totp",
+) -> PortfolioDiscoveryResult:
+    """Login to Bourse Direct and read its Socket.IO portfolio event."""
+    from boursedirect_api import BourseDirectClient
+    from boursedirect_api.exceptions import BourseDirectError
+
+    async def skip_keyring_save() -> None:
+        # The Django account owns encrypted credentials and the app manages
+        # broker session persistence separately from the library keyring.
+        return None
+
+    client = BourseDirectClient()
+    client._save_session = skip_keyring_save
+    # If the connector ever persists to the OS keyring, deposit ciphertext
+    # only: envelope-encrypt with the application master key so a raw keyring
+    # dump is useless without the key file.
+    from .encryption import decrypt_from_keyring, encrypt_for_keyring
+
+    client.set_keyring_transformer(
+        encrypt=encrypt_for_keyring, decrypt=decrypt_from_keyring
+    )
+    authenticated = False
+    try:
+        async with client:
+            if challenge_state:
+                for cookie in challenge_state.get("cookies", []):
+                    client.session.cookies.set(
+                        cookie["name"],
+                        cookie["value"],
+                        domain=cookie.get("domain"),
+                        path=cookie.get("path", "/"),
+                    )
+                client._username = account.broker_username
+                client._two_factor_pending = True
+                await client.login_with_2fa(
+                    account.broker_username,
+                    account.broker_password,
+                    code or "",
+                    method=method,
+                )
+                authenticated = True
+            else:
+                response = await client.login(
+                    account.broker_username, account.broker_password
+                )
+                if response.get("two_factor_required"):
+                    active = await client.get_2fa_active_systems()
+                    methods = [
+                        str(item.get("type", "")).lower()
+                        for item in active.get("systems", [])
+                        if isinstance(item, dict) and item.get("enabled") is True
+                    ]
+                    selected_method = next(
+                        (candidate for candidate in ("totp", "sms", "email") if candidate in methods),
+                        "totp",
+                    )
+                    cookies = [
+                        {
+                            "name": cookie.name,
+                            "value": cookie.value,
+                            "domain": cookie.domain,
+                            "path": cookie.path,
+                        }
+                        for cookie in client.session.cookies.jar
+                    ]
+                    return PortfolioDiscoveryResult(
+                        success=False,
+                        login_result=LoginResult(
+                            success=False,
+                            requires_2fa=True,
+                            two_factor_methods=[selected_method],
+                            error_message="Validation à deux facteurs requise.",
+                            challenge_state={"cookies": cookies},
+                        ),
+                    )
+                authenticated = True
+            portfolios = await client.list_portfolios()
+            return PortfolioDiscoveryResult(success=True, portfolios=portfolios)
+    except BourseDirectError as exc:
+        return PortfolioDiscoveryResult(
+            success=False,
+            login_result=(
+                LoginResult(
+                    success=False,
+                    requires_2fa=True,
+                    two_factor_methods=[method],
+                    error_message="Code de validation incorrect, veuillez réessayer.",
+                    challenge_state=challenge_state,
+                )
+                if challenge_state and not authenticated
+                else None
+            ),
+            error_message=str(exc),
+        )
+    except Exception as exc:  # noqa: BLE001 - broker/network failures are shown in UI
+        logger.exception("Bourse Direct portfolio discovery failed")
+        return PortfolioDiscoveryResult(success=False, error_message=str(exc))
+
+
+def discover_boursedirect_portfolios(
+    account: TradingAccount,
+    challenge_state: dict[str, Any] | None = None,
+    code: str | None = None,
+    method: str = "totp",
+) -> PortfolioDiscoveryResult:
+    """Synchronously authenticate to Bourse Direct and list portfolios."""
+    return asyncio.run(
+        _async_discover_boursedirect_portfolios(account, challenge_state, code, method)
+    )
+
+
+def store_boursedirect_portfolios(account: TradingAccount, portfolios: list[Any]) -> int:
+    """Upsert discovered Bourse Direct portfolios and deactivate stale entries."""
+    from django.db import transaction
+
+    from .models import TradingPortfolio
+
+    discovered_ids: set[str] = set()
+    with transaction.atomic():
+        for item in portfolios:
+            broker_id = str(item.id)
+            discovered_ids.add(broker_id)
+            TradingPortfolio.objects.update_or_create(
+                account=account,
+                broker_portfolio_id=broker_id,
+                defaults={
+                    "name": item.label or item.id,
+                    "account_type": item.account_type,
+                    "asset_count": item.asset_count,
+                    "is_active": True,
+                },
+            )
+        account.portfolios.exclude(broker_portfolio_id="").exclude(
+            broker_portfolio_id__in=discovered_ids
+        ).update(is_active=False)
+        legacy = account.portfolios.filter(broker_portfolio_id="").first()
+        if legacy:
+            if not legacy.positions.exists() and not legacy.transactions.exists():
+                legacy.delete()
+            else:
+                legacy.name = "Données historiques (avant découverte)"
+                legacy.save(update_fields=["name", "updated_at"])
+    return len(discovered_ids)
+
+
+async def _async_discover_degiro_portfolios(
+    account: TradingAccount,
+    session_data: dict[str, Any],
+) -> list[Any]:
+    """List the portfolios available to the logged-in Degiro account."""
+    client = _build_client(account)
+    async with client:
+        session = Session(
+            int_account=session_data["int_account"],
+            session_id=session_data["session_id"],
+            username=account.broker_username,
+            device_id=session_data.get("device_id", ""),
+            user_tokens=session_data.get("user_tokens", []),
+        )
+        client.set_session(session)
+        return await client.get_portfolios()
+
+
+def discover_degiro_portfolios(
+    account: TradingAccount,
+    *,
+    totp_code: str | None = None,
+    captcha_solution: str | None = None,
+    challenge_state: dict[str, Any] | None = None,
+    sms_code: str | None = None,
+    in_app_approved: bool = False,
+) -> PortfolioDiscoveryResult:
+    """Discover Degiro portfolios using the stored session, logging in if needed.
+
+    Degiro exposes a single portfolio per account (its ``intAccount``), so the
+    discovery result is used to create or refresh that portfolio locally.
+    Challenge parameters are forwarded so a 2FA/captcha prompt can be resumed.
+    """
+    try:
+        portfolios = _fetch_with_auto_login(
+            account,
+            lambda session: _async_discover_degiro_portfolios(account, session),
+            totp_code=totp_code,
+            captcha_solution=captcha_solution,
+            challenge_state=challenge_state,
+            sms_code=sms_code,
+            in_app_approved=in_app_approved,
+        )
+    except DegiroError as exc:
+        logger.exception("Degiro portfolio discovery failed")
+        return PortfolioDiscoveryResult(success=False, error_message=f"Erreur Degiro: {exc}")
+
+    if isinstance(portfolios, LoginResult):
+        return PortfolioDiscoveryResult(success=False, login_result=portfolios)
+    return PortfolioDiscoveryResult(success=True, portfolios=portfolios)
+
+
+def store_degiro_portfolios(account: TradingAccount, portfolios: list[Any]) -> int:
+    """Upsert discovered Degiro portfolios and deactivate stale entries."""
+    from django.db import transaction
+
+    from .models import TradingPortfolio
+
+    discovered_ids: set[str] = set()
+    with transaction.atomic():
+        for item in portfolios:
+            broker_id = str(item.int_account)
+            discovered_ids.add(broker_id)
+            name = f"Compte {broker_id}"
+            if item.base_currency:
+                name = f"Compte {broker_id} ({item.base_currency})"
+            TradingPortfolio.objects.update_or_create(
+                account=account,
+                broker_portfolio_id=broker_id,
+                defaults={"name": name, "is_active": True},
+            )
+        account.portfolios.exclude(broker_portfolio_id="").exclude(
+            broker_portfolio_id__in=discovered_ids
+        ).update(is_active=False)
+        legacy = account.portfolios.filter(broker_portfolio_id="").first()
+        if legacy:
+            if not legacy.positions.exists() and not legacy.transactions.exists():
+                legacy.delete()
+            else:
+                legacy.name = "Données historiques (avant découverte)"
+                legacy.save(update_fields=["name", "updated_at"])
+    return len(discovered_ids)
+
+
+def _build_etoro_client(account: TradingAccount) -> Any:
+    """Build an EtoroClient from the stored API keys.
+
+    eToro authenticates with two static API keys: ``broker_username`` holds
+    the ``x-api-key`` and ``broker_password`` holds the ``x-user-key``.
+    """
+    from etoro_api import EtoroClient
+
+    return EtoroClient(
+        account.broker_username,
+        account.broker_password,
+        environment=_etoro_environment(account),
+    )
+
+
+def _etoro_environment(account: TradingAccount) -> str:
+    """Return the eToro environment ("real" or "demo") for this account."""
+    try:
+        data = json.loads(account.session_token) if account.session_token else {}
+    except (json.JSONDecodeError, TypeError, ValueError, InvalidToken):
+        data = {}
+    if isinstance(data, dict) and data.get("environment") == "demo":
+        return "demo"
+    return "real"
+
+
+def _etoro_portfolio(account: TradingAccount, portfolio: TradingPortfolio) -> TradingPortfolio:
+    """Return the portfolio matching the account's eToro environment.
+
+    eToro exposes one trading account per environment; the environment is
+    stored in the (encrypted) session token as ``{"environment": ...}``.
+    """
+    environment = _etoro_environment(account)
+    match = portfolio.account.portfolios.filter(
+        is_active=True, account_type=environment
+    ).first()
+    return match or portfolio
+
+
+async def _async_discover_etoro_portfolios(account: TradingAccount) -> list[Any]:
+    """List the eToro trading account(s) visible with the stored API keys."""
+    client = _build_etoro_client(account)
+    async with client:
+        return await client.list_accounts()
+
+
+def discover_etoro_portfolios(account: TradingAccount) -> PortfolioDiscoveryResult:
+    """Discover eToro portfolios using the stored API keys.
+
+    eToro uses static API keys instead of a password login, so there is no
+    2FA/captcha challenge and no session to persist.
+    """
+    if not account.has_credentials:
+        return PortfolioDiscoveryResult(
+            success=False,
+            error_message="Configurez les clés API eToro (API key et user key).",
+        )
+    try:
+        portfolios = asyncio.run(_async_discover_etoro_portfolios(account))
+    except Exception as exc:  # noqa: BLE001 - broker/network failures are shown in UI
+        logger.exception("eToro portfolio discovery failed")
+        return PortfolioDiscoveryResult(success=False, error_message=f"Erreur eToro: {exc}")
+    return PortfolioDiscoveryResult(success=True, portfolios=portfolios)
+
+
+def store_etoro_portfolios(account: TradingAccount, portfolios: list[Any]) -> int:
+    """Upsert discovered eToro accounts and deactivate stale entries."""
+    from django.db import transaction
+
+    from .models import TradingPortfolio
+
+    discovered_ids: set[str] = set()
+    with transaction.atomic():
+        for item in portfolios:
+            broker_id = str(item.id)
+            discovered_ids.add(broker_id)
+            TradingPortfolio.objects.update_or_create(
+                account=account,
+                broker_portfolio_id=broker_id,
+                defaults={
+                    "name": item.name or f"Compte {broker_id}",
+                    "account_type": item.account_type or "",
+                    "asset_count": item.asset_count or 0,
+                    "is_active": True,
+                },
+            )
+        account.portfolios.exclude(broker_portfolio_id="").exclude(
+            broker_portfolio_id__in=discovered_ids
+        ).update(is_active=False)
+        legacy = account.portfolios.filter(broker_portfolio_id="").first()
+        if legacy:
+            if not legacy.positions.exists() and not legacy.transactions.exists():
+                legacy.delete()
+            else:
+                legacy.name = "Données historiques (avant découverte)"
+                legacy.save(update_fields=["name", "updated_at"])
+    return len(discovered_ids)
+
+
+def _export_challenge_state(client: DegiroClient, method: str) -> dict[str, Any]:
+    state = client.export_auth_state()
+    state["challenge_method"] = method
+    return state
+
+
+def _captcha_image_data(payload: dict[str, Any]) -> str | None:
+    """Accept only inline raster images from a broker CAPTCHA payload."""
+    for key in ("captchaImage", "captcha_image", "imageData", "image"):
+        value = payload.get(key)
+        if not isinstance(value, str):
+            continue
+        if re.fullmatch(r"data:image/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=_-]+", value):
+            return value
+        if re.fullmatch(r"[A-Za-z0-9+/=_-]{64,}", value):
+            return f"data:image/png;base64,{value}"
+    return None
+
+
+def _build_client(account: TradingAccount) -> DegiroClient:
+    """Build a DegiroClient configured for the given account."""
+    # Restore device_id and user_tokens from stored session if available
+    device_id = None
+    user_tokens = None
+    
+    if account._session_token:
+        try:
+            session_data = json.loads(account.session_token)
+            device_id = session_data.get("device_id")
+            user_tokens = session_data.get("user_tokens")
+        except (json.JSONDecodeError, TypeError, InvalidToken):
+            pass
+    
+    return DegiroClient(
+        device_id=device_id,
+        user_tokens=user_tokens,
+    )
+
+
+async def _async_login(
+    account: TradingAccount,
+    password: str,
+    totp_code: str | None = None,
+    captcha_solution: str | None = None,
+    challenge_state: dict[str, Any] | None = None,
+    sms_code: str | None = None,
+    in_app_approved: bool = False,
+) -> LoginResult:
+    """Perform async login to the broker.
+    
+    Args:
+        account: The trading account with broker_username set.
+        password: The broker password (decrypted by the caller).
+        totp_code: Optional 2FA code if required.
+    
+    Returns:
+        LoginResult indicating success or what's needed next.
+    """
+    client = _build_client(account)
+    if challenge_state:
+        client.restore_auth_state(challenge_state)
+    
+    try:
+        async with client:
+            try:
+                method = challenge_state.get("challenge_method") if challenge_state else None
+                if method == "totp" and totp_code:
+                    result = await client.login_totp(totp_code)
+                elif method == "sms" and sms_code:
+                    result = await client.login_sms(sms_code)
+                elif method == "in_app" and in_app_approved:
+                    result = await client.login_in_app(timeout=90, poll_interval=3)
+                else:
+                    result = await client.login(
+                        username=account.broker_username,
+                        password=password,
+                        solution=captcha_solution,
+                    )
+            except TotpRequiredError:
+                if not totp_code or method == "totp":
+                    return LoginResult(
+                        success=False,
+                        requires_2fa=True,
+                        two_factor_methods=["totp"],
+                        error_message=(
+                            "Code TOTP incorrect, veuillez réessayer."
+                            if totp_code else "Code TOTP requis"
+                        ),
+                        challenge_state=_export_challenge_state(client, "totp"),
+                    )
+                result = await client.login_totp(totp_code, solution=captcha_solution)
+            except (SmsRequiredError, InAppTotpRequiredError) as challenge:
+                method = "sms" if isinstance(challenge, SmsRequiredError) else "in_app"
+                if method == "sms":
+                    await client.request_sms_code()
+                else:
+                    await client.request_in_app_token()
+                return LoginResult(
+                    success=False,
+                    requires_2fa=True,
+                    two_factor_methods=[method],
+                    error_message=(
+                        "Code SMS requis" if method == "sms"
+                        else "Validation dans l’application du broker requise"
+                    ),
+                    challenge_state=_export_challenge_state(client, method),
+                )
+
+            return LoginResult(success=True, session=result.session)
+
+    except CaptchaRequiredError as captcha_error:
+        site_key = None
+        try:
+            async with _build_client(account) as settings_client:
+                settings = await settings_client.get_login_settings()
+                site_key = settings.get("siteKey") or settings.get("captchaSiteKey")
+        except DegiroError:
+            logger.info("Could not retrieve broker CAPTCHA settings")
+        return LoginResult(
+            success=False,
+            requires_captcha=True,
+            captcha_site_key=str(site_key) if site_key else None,
+            captcha_image_data=_captcha_image_data(captcha_error.payload),
+            error_message="Le broker demande une validation CAPTCHA.",
+            challenge_state=_export_challenge_state(client, "captcha"),
+        )
+    except TotpRequiredError:
+        return LoginResult(
+            success=False,
+            requires_2fa=True,
+            two_factor_methods=["totp"],
+            error_message="Code TOTP requis",
+            challenge_state=_export_challenge_state(client, "totp"),
+        )
+    except SmsRequiredError:
+        return LoginResult(
+            success=False,
+            requires_2fa=True,
+            two_factor_methods=["sms"],
+            error_message="Code SMS requis",
+            challenge_state=_export_challenge_state(client, "sms"),
+        )
+    except InAppTotpRequiredError:
+        return LoginResult(
+            success=False,
+            requires_2fa=True,
+            two_factor_methods=["in_app"],
+            error_message="Validation dans l’application du broker requise",
+            challenge_state=_export_challenge_state(client, "in_app"),
+        )
+    except BadCredentialsError:
+        method = challenge_state.get("challenge_method") if challenge_state else None
+        if (totp_code and client.export_auth_state().get("pending_login")) or method in {"totp", "sms"}:
+            method = "totp" if totp_code else method
+            return LoginResult(
+                success=False,
+                requires_2fa=True,
+                two_factor_methods=[method],
+                error_message="Code de validation incorrect, veuillez réessayer.",
+                challenge_state=_export_challenge_state(client, method),
+            )
+        return LoginResult(success=False, error_message="Identifiants incorrects")
+    except AccountBlockedError:
+        return LoginResult(success=False, error_message="Compte bloqué - contactez Degiro")
+    except DegiroError as e:
+        method = challenge_state.get("challenge_method") if challenge_state else None
+        if method in {"totp", "sms", "in_app"} and (
+            totp_code or sms_code or in_app_approved
+        ):
+            return LoginResult(
+                success=False,
+                requires_2fa=True,
+                two_factor_methods=[method],
+                error_message=str(e),
+                challenge_state=_export_challenge_state(client, method),
+            )
+        logger.exception("Degiro login error")
+        return LoginResult(success=False, error_message=f"Erreur Degiro: {e}")
+
+
+def login_to_broker(
+    account: TradingAccount,
+    password: str,
+    totp_code: str | None = None,
+    captcha_solution: str | None = None,
+    challenge_state: dict[str, Any] | None = None,
+    sms_code: str | None = None,
+    in_app_approved: bool = False,
+) -> LoginResult:
+    """Synchronous wrapper for broker login.
+    
+    Call this from Django views.
+    """
+    result = asyncio.run(
+        _async_login(
+            account,
+            password,
+            totp_code,
+            captcha_solution,
+            challenge_state,
+            sms_code,
+            in_app_approved,
+        )
+    )
+    if result.success and result.session is not None:
+        session = result.session
+        account.session_token = json.dumps({
+            "int_account": session.int_account,
+            "session_id": session.session_id,
+            "device_id": session.device_id,
+            "user_tokens": session.user_tokens,
+        })
+        account.session_expires_at = timezone.now() + DEFAULT_SESSION_DURATION
+        account.save(update_fields=['_session_token', 'session_expires_at', 'updated_at'])
+    return result
+
+
+async def _fetch_broker_data(
+    account: TradingAccount,
+    session_data: dict[str, Any],
+) -> tuple[list[Any], dict[str, Any], Any, dict[str, Any]]:
+    """Fetch current positions, cash balances and the exchange dictionary."""
+    client = _build_client(account)
+    async with client:
+        session = Session(
+            int_account=session_data["int_account"],
+            session_id=session_data["session_id"],
+            username=account.broker_username,
+            device_id=session_data.get("device_id", ""),
+            user_tokens=session_data.get("user_tokens", []),
+        )
+        client.set_session(session)
+        positions = await client.get_positions(with_product_info=True)
+        cash = await client.get_cash()
+        try:
+            exchanges = await client.get_exchanges()
+        except DegiroError:
+            # Exchange names are best-effort metadata; a dictionary failure
+            # must not fail the whole position sync.
+            logger.exception("Degiro exchange dictionary fetch failed")
+            exchanges = {}
+    return positions, {
+        currency: {
+            'total': str(balance.total), 'flatex_cash': str(balance.flatex_cash),
+            'unsettled_cash': str(balance.unsettled_cash),
+        } for currency, balance in cash.balances.items()
+    }, cash.as_of, exchanges
+
+
+async def _fetch_transactions(
+    account: TradingAccount,
+    session_data: dict[str, Any],
+    from_date: date,
+    to_date: date,
+) -> tuple[list[Any], Any, list[Any]]:
+    """Fetch transaction history, cash movements and account info."""
+    client = _build_client(account)
+    async with client:
+        session = Session(
+            int_account=session_data["int_account"],
+            session_id=session_data["session_id"],
+            username=account.broker_username,
+            device_id=session_data.get("device_id", ""),
+            user_tokens=session_data.get("user_tokens", []),
+        )
+        client.set_session(session)
+        account_info = await client.get_account_info()
+        transactions = await client.get_transactions(
+            from_date=from_date,
+            to_date=to_date,
+            with_product_info=True,
+        )
+        try:
+            exchanges = await client.get_exchanges()
+        except DegiroError:
+            # Exchange names are best-effort metadata; a dictionary failure
+            # must not fail the whole transaction sync.
+            logger.exception("Degiro exchange dictionary fetch failed")
+            exchanges = {}
+        try:
+            cash_movements = await client.get_cash_movements(
+                from_date=from_date, to_date=to_date
+            )
+        except DegiroError:
+            # Cash ledger is best-effort: a failed movements fetch must not
+            # fail the whole transaction sync.
+            logger.exception("Degiro cash movements fetch failed")
+            cash_movements = []
+    return transactions, account_info, cash_movements, exchanges
+
+
+def _stored_session_data(account: TradingAccount) -> dict[str, Any] | None:
+    if not account._session_token:
+        return None
+    try:
+        data = json.loads(account.session_token)
+    except (json.JSONDecodeError, TypeError, ValueError, InvalidToken):
+        return None
+    if not isinstance(data, dict) or not {"int_account", "session_id"}.issubset(data):
+        return None
+    return data
+
+
+def _clear_session(account: TradingAccount) -> None:
+    account.session_token = ""
+    account.session_expires_at = None
+    account.save(update_fields=["_session_token", "session_expires_at", "updated_at"])
+
+
+def _fetch_with_auto_login(
+    account: TradingAccount,
+    fetch,
+    *,
+    totp_code: str | None = None,
+    captcha_solution: str | None = None,
+    challenge_state: dict[str, Any] | None = None,
+    sms_code: str | None = None,
+    in_app_approved: bool = False,
+):
+    """Use a stored token first; re-authenticate only when it is absent or rejected."""
+    session_data = _stored_session_data(account)
+    if session_data:
+        try:
+            return asyncio.run(fetch(session_data))
+        except SessionExpiredError:
+            logger.info("Stored broker session was rejected; re-authenticating")
+            _clear_session(account)
+    elif account._session_token:
+        _clear_session(account)
+
+    if not account.has_credentials:
+        return LoginResult(success=False, error_message="Configurez les identifiants du broker.")
+
+    login_result = login_to_broker(
+        account,
+        account.broker_password,
+        totp_code,
+        captcha_solution,
+        challenge_state,
+        sms_code,
+        in_app_approved,
+    )
+    if not login_result.success:
+        return login_result
+
+    session_data = _stored_session_data(account)
+    if not session_data:
+        _clear_session(account)
+        return LoginResult(success=False, error_message="Le broker n’a pas fourni de session valide.")
+    try:
+        return asyncio.run(fetch(session_data))
+    except SessionExpiredError:
+        _clear_session(account)
+        return LoginResult(success=False, error_message="Le broker a immédiatement rejeté la nouvelle session.")
+
+
+def sync_positions(
+    account: TradingAccount,
+    *,
+    portfolio: TradingPortfolio | None = None,
+    sync_ledger: bool = True,
+    progress_callback=None,
+) -> SyncResult:
+    """Fetch broker records asynchronously and persist them synchronously."""
+    portfolio = portfolio or account.portfolios.filter(is_active=True).first()
+    if portfolio is None:
+        return SyncResult(
+            success=False,
+            error_message=(
+                "Aucun portefeuille découvert pour ce compte. "
+                "Lancez la découverte des portefeuilles du broker."
+            ),
+        )
+    if portfolio.account_id != account.pk:
+        return SyncResult(success=False, error_message="Le portefeuille ne correspond pas au compte.")
+    if account.platform == SupportedPlatform.ETORO.code:
+        return _sync_etoro_positions(
+            account, portfolio, sync_ledger=sync_ledger,
+            progress_callback=progress_callback,
+        )
+    try:
+        if progress_callback:
+            progress_callback("positions", 0, 0, 0)
+        positions = _fetch_with_auto_login(
+            account, lambda session: _fetch_broker_data(account, session)
+        )
+    except DegiroError as e:
+        logger.exception("Degiro sync error")
+        return SyncResult(
+            success=False,
+            error_message=f"Erreur Degiro: {e}",
+        )
+
+    if isinstance(positions, LoginResult):
+        return SyncResult(
+            success=False,
+            error_message=positions.error_message,
+            login_result=positions,
+        )
+
+    positions, cash_balances, cash_as_of, exchanges = positions
+    if progress_callback:
+        progress_callback("positions", 100, len(positions), len(positions))
+    synced_count = _persist_positions(portfolio, positions)
+    _persist_instruments(account.platform, positions, exchanges)
+    # cash_as_of is the date of the last cash movement, not the timestamp of
+    # this portfolio request. Keep the actual request/snapshot time here.
+    snapshot_at = timezone.now()
+    account.cash_balances = cash_balances
+    account.portfolio_snapshot_at = snapshot_at
+    account.last_sync_at = timezone.now()
+    account.save(update_fields=['last_sync_at', 'cash_balances', 'portfolio_snapshot_at', 'updated_at'])
+    portfolio.last_sync_at = snapshot_at
+    portfolio.save(update_fields=["last_sync_at", "updated_at"])
+    # Keep the transaction ledger bounded by this portfolio snapshot date.
+    if sync_ledger:
+        sync_transactions(
+            account, portfolio=portfolio, full_sync=False,
+            to_date=snapshot_at.date(),
+            progress_callback=progress_callback,
+        )
+    return SyncResult(success=True, positions_synced=synced_count)
+
+
+def sync_transactions(
+    account: TradingAccount,
+    *,
+    portfolio: TradingPortfolio | None = None,
+    full_sync: bool,
+    to_date: date | None = None,
+    progress_callback=None,
+) -> TransactionSyncResult:
+    """Synchronize the full transaction history or the latest known period."""
+    if account.platform not in (
+        SupportedPlatform.DEGIRO.code,
+        SupportedPlatform.ETORO.code,
+    ):
+        return TransactionSyncResult(
+            success=False,
+            error_message=(
+                f"Le connecteur {account.platform_name} ne prend pas encore "
+                "en charge la synchronisation des transactions."
+            ),
+        )
+    portfolio = portfolio or account.portfolios.filter(is_active=True).first()
+    if portfolio is None:
+        return TransactionSyncResult(
+            success=False,
+            error_message=(
+                "Aucun portefeuille découvert pour ce compte. "
+                "Lancez la découverte des portefeuilles du broker."
+            ),
+        )
+    if portfolio.account_id != account.pk:
+        return TransactionSyncResult(success=False, error_message="Le portefeuille ne correspond pas au compte.")
+    if account.platform == SupportedPlatform.ETORO.code:
+        return _sync_etoro_transactions(account, portfolio, full_sync, to_date, progress_callback)
+    if full_sync:
+        from_date = date(1970, 1, 1)
+    else:
+        # Incremental window: resume from the latest known record in either
+        # ledger (trades or cash movements), or from the epoch when empty.
+        latest_trade = TradingTransaction.objects.filter(
+            portfolio=portfolio
+        ).aggregate(latest=Max("timestamp"))["latest"]
+        latest_cash = CashMovementRecord.objects.filter(
+            portfolio=portfolio
+        ).aggregate(latest=Max("timestamp"))["latest"]
+        latest_date = max(
+            (stamp for stamp in (latest_trade, latest_cash) if stamp),
+            default=None,
+        )
+        from_date = latest_date.date() if latest_date else date(1970, 1, 1)
+
+    to_date = to_date or timezone.localdate()
+    try:
+        fetch_result = _fetch_with_auto_login(
+            account,
+            lambda session: _fetch_transactions(account, session, from_date, to_date),
+        )
+    except DegiroError as exc:
+        logger.exception("Degiro transaction sync error")
+        return TransactionSyncResult(
+            success=False,
+            error_message=f"Erreur Degiro: {exc}",
+        )
+
+    if isinstance(fetch_result, LoginResult):
+        return TransactionSyncResult(
+            success=False,
+            error_message=fetch_result.error_message,
+            login_result=fetch_result,
+        )
+
+    transactions, account_info, cash_movements, exchanges = fetch_result
+    base_currency = account_info.base_currency
+
+    def report(stage: str, percent: int, processed: int, total: int) -> None:
+        if progress_callback:
+            progress_callback(stage, percent, processed, total)
+
+    report("download", 100, len(transactions), len(transactions))
+    synced_count = _persist_transactions(
+        portfolio, transactions, base_currency,
+        progress_callback=(
+            lambda percent, processed, total: report(
+                "transactions", percent, processed, total
+            )
+            if progress_callback else None
+        ),
+    )
+    report("cash_movements", 100, len(cash_movements), len(cash_movements))
+    _persist_cash_movements(portfolio, cash_movements, account_info)
+    report("instruments", 100, len(transactions), len(transactions))
+    _persist_instruments(account.platform, transactions, exchanges)
+    return TransactionSyncResult(success=True, transactions_synced=synced_count)
+
+
+async def _async_fetch_etoro_data(account: TradingAccount, account_id: str) -> tuple[list[Any], list[Any]]:
+    """Fetch eToro positions and cash balances without accessing the ORM."""
+    client = _build_etoro_client(account)
+    async with client:
+        positions = await client.list_positions(account_id)
+        cash = await client.get_cash(account_id)
+    return positions, cash
+
+
+async def _async_fetch_etoro_transactions(
+    account: TradingAccount,
+    account_id: str,
+    from_date: date,
+    to_date: date,
+) -> list[Any]:
+    """Fetch eToro trade history for the given window."""
+    client = _build_etoro_client(account)
+    async with client:
+        return await client.list_transactions(
+            account_id, from_date=from_date, to_date=to_date
+        )
+
+
+def _sync_etoro_positions(
+    account: TradingAccount,
+    portfolio: TradingPortfolio,
+    *,
+    sync_ledger: bool,
+    progress_callback=None,
+) -> SyncResult:
+    """Synchronize eToro positions and cash using the stored API keys."""
+    if not account.has_credentials:
+        return SyncResult(
+            success=False,
+            error_message="Configurez les clés API eToro (API key et user key).",
+        )
+    try:
+        if progress_callback:
+            progress_callback("positions", 0, 0, 0)
+        positions, cash = asyncio.run(
+            _async_fetch_etoro_data(account, portfolio.broker_portfolio_id)
+        )
+    except Exception as exc:  # noqa: BLE001 - broker/network failures are shown in UI
+        logger.exception("eToro sync error")
+        return SyncResult(success=False, error_message=f"Erreur eToro: {exc}")
+
+    if progress_callback:
+        progress_callback("positions", 100, len(positions), len(positions))
+    synced_count = _persist_etoro_positions(portfolio, positions)
+    snapshot_at = timezone.now()
+    account.cash_balances = {
+        balance.currency: {
+            "total": str(balance.total if balance.total is not None else balance.available),
+            "available": str(balance.available),
+            "unsettled": str(balance.unsettled) if balance.unsettled is not None else None,
+        }
+        for balance in cash
+    }
+    account.portfolio_snapshot_at = snapshot_at
+    account.last_sync_at = snapshot_at
+    account.save(update_fields=["last_sync_at", "cash_balances", "portfolio_snapshot_at", "updated_at"])
+    portfolio.last_sync_at = snapshot_at
+    portfolio.save(update_fields=["last_sync_at", "updated_at"])
+    if sync_ledger:
+        sync_transactions(
+            account, portfolio=portfolio, full_sync=False,
+            to_date=snapshot_at.date(),
+            progress_callback=progress_callback,
+        )
+    return SyncResult(success=True, positions_synced=synced_count)
+
+
+def _persist_etoro_positions(portfolio: TradingPortfolio, positions: list[Any]) -> int:
+    """Persist normalized eToro positions; eToro exposes one row per instrument."""
+    existing_ids: set[str] = set()
+    for position in positions:
+        if not position.quantity:
+            continue
+        broker_id = position.instrument_id or position.name
+        if not broker_id:
+            continue
+        existing_ids.add(broker_id)
+        Position.objects.update_or_create(
+            portfolio=portfolio,
+            broker_position_id=broker_id,
+            defaults={
+                "instrument_id": position.instrument_id or "",
+                "name": position.name or "",
+                "ticker": position.ticker or "",
+                "isin": position.isin or "",
+                "market": position.market or "",
+                "currency": position.currency or "USD",
+                "quantity": Decimal(str(position.quantity)),
+                "current_price": (
+                    Decimal(str(position.current_price))
+                    if position.current_price is not None else None
+                ),
+                "market_value": (
+                    Decimal(str(position.market_value))
+                    if position.market_value is not None else None
+                ),
+                "average_cost": (
+                    Decimal(str(position.average_cost))
+                    if position.average_cost is not None else None
+                ),
+                "unrealized_pl": (
+                    Decimal(str(position.unrealized_pl))
+                    if position.unrealized_pl is not None else None
+                ),
+            },
+        )
+    Position.objects.filter(portfolio=portfolio).exclude(
+        broker_position_id__in=existing_ids
+    ).delete()
+    return len(existing_ids)
+
+
+def _sync_etoro_transactions(
+    account: TradingAccount,
+    portfolio: TradingPortfolio,
+    full_sync: bool,
+    to_date: date | None,
+    progress_callback,
+) -> TransactionSyncResult:
+    """Synchronize eToro trade history using the stored API keys."""
+    if not account.has_credentials:
+        return TransactionSyncResult(
+            success=False,
+            error_message="Configurez les clés API eToro (API key et user key).",
+        )
+    if full_sync:
+        from_date = date(1970, 1, 1)
+    else:
+        latest_date = TradingTransaction.objects.filter(
+            portfolio=portfolio
+        ).aggregate(latest=Max("timestamp"))["latest"]
+        from_date = latest_date.date() if latest_date else date(1970, 1, 1)
+    to_date = to_date or timezone.localdate()
+    try:
+        transactions = asyncio.run(
+            _async_fetch_etoro_transactions(
+                account, portfolio.broker_portfolio_id, from_date, to_date
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 - broker/network failures are shown in UI
+        logger.exception("eToro transaction sync error")
+        return TransactionSyncResult(success=False, error_message=f"Erreur eToro: {exc}")
+
+    synced_count = _persist_etoro_transactions(
+        portfolio, transactions, progress_callback=progress_callback
+    )
+    return TransactionSyncResult(success=True, transactions_synced=synced_count)
+
+
+def _persist_etoro_transactions(
+    portfolio: TradingPortfolio,
+    transactions: list[Any],
+    progress_callback=None,
+) -> int:
+    """Persist normalized eToro trades (all in USD, kind TRADE)."""
+    from connectors_contract.models import TradeSide
+
+    synced_count = 0
+    total = len(transactions)
+    last_percent = -1
+    for index, transaction in enumerate(transactions, start=1):
+        timestamp = parse_datetime(transaction.date)
+        if timestamp is None:
+            continue
+        if timezone.is_naive(timestamp):
+            timestamp = timezone.make_aware(timestamp)
+        side = (
+            TradingTransaction.Side.BUY
+            if transaction.side == TradeSide.BUY
+            else TradingTransaction.Side.SELL
+            if transaction.side == TradeSide.SELL
+            else TradingTransaction.Side.OTHER
+        )
+        defaults = {
+            "timestamp": timestamp,
+            "broker_instrument_id": str(transaction.instrument_id or ""),
+            "side": side,
+            "kind": (
+                TradingTransaction.Kind.BUY
+                if side == TradingTransaction.Side.BUY
+                else TradingTransaction.Kind.SELL
+                if side == TradingTransaction.Side.SELL
+                else TradingTransaction.Kind.OTHER
+            ),
+            "quantity": (
+                Decimal(str(abs(transaction.quantity)))
+                if transaction.quantity is not None else Decimal("0")
+            ),
+            "price": (
+                Decimal(str(transaction.price))
+                if transaction.price is not None else Decimal("0")
+            ),
+            "currency": transaction.currency or "USD",
+            "broker_transaction_fee": (
+                Decimal(str(transaction.fees)) if transaction.fees is not None else None
+            ),
+            "broker_transaction_fee_currency": transaction.currency or "USD",
+        }
+        if transaction.id:
+            TradingTransaction.objects.update_or_create(
+                portfolio=portfolio,
+                broker_transaction_id=str(transaction.id),
+                defaults=defaults,
+            )
+        else:
+            TradingTransaction.objects.create(portfolio=portfolio, **defaults)
+        synced_count += 1
+        if progress_callback and total:
+            percent = int(index * 100 / total)
+            if percent != last_percent or index == total:
+                progress_callback(percent, index, total)
+                last_percent = percent
+    return synced_count
+
+
+def _persist_positions(portfolio: TradingPortfolio, positions: list[Any]) -> int:
+    existing_ids = set()
+    for position in positions:
+        if getattr(position, 'position_type', 'PRODUCT') == 'CASH':
+            continue
+        if not getattr(position, 'id', None) or not getattr(position, 'size', 0):
+            continue
+        broker_id = (
+            str(position.id)
+        )
+        existing_ids.add(broker_id)
+        Position.objects.update_or_create(
+            portfolio=portfolio,
+            broker_position_id=broker_id,
+            defaults={
+                'instrument_id': str(position.id),
+                'name': getattr(getattr(position, 'product', None), 'name', '') or '',
+                'ticker': getattr(getattr(position, 'product', None), 'symbol', '') or '',
+                'isin': getattr(getattr(position, 'product', None), 'isin', '') or '',
+                'market': '', 'currency': 'EUR', 'quantity': position.size,
+                'current_price': position.price, 'market_value': position.value,
+                'average_cost': position.break_even_price,
+                'unrealized_pl': position.unrealized_pl_base,
+            },
+        )
+    Position.objects.filter(portfolio=portfolio).exclude(
+        broker_position_id__in=existing_ids
+    ).delete()
+    return len(existing_ids)
+
+
+def _persist_transactions(
+    portfolio: TradingPortfolio,
+    transactions: list[Any],
+    base_currency: str,
+    progress_callback=None,
+) -> int:
+    synced_count = 0
+    dated_transactions = [
+        (parse_datetime(item.date), item) for item in transactions
+    ]
+    dated_transactions = [(stamp, item) for stamp, item in dated_transactions if stamp]
+    dated_transactions.sort(key=lambda pair: pair[0])
+    total = len(dated_transactions)
+    last_percent = -1
+    for transaction_index, (timestamp, transaction) in enumerate(dated_transactions, start=1):
+        if timezone.is_naive(timestamp):
+            timestamp = timezone.make_aware(timestamp)
+        product = transaction.product
+        transaction_kind = getattr(transaction, 'kind', None)
+        transaction_kind = getattr(transaction_kind, 'value', transaction_kind)
+        transaction_type_id = getattr(transaction, 'transaction_type_id', None)
+        if transaction_kind:
+            kind_text = str(transaction_kind).lower()
+            if 'dividend' in kind_text:
+                kind = TradingTransaction.Kind.DIVIDEND
+            elif 'cashin' in kind_text or 'cash_in' in kind_text or 'cash-in' in kind_text:
+                kind = TradingTransaction.Kind.CASHIN
+            elif 'cashout' in kind_text or 'cash_out' in kind_text or 'cash-out' in kind_text:
+                kind = TradingTransaction.Kind.CASHOUT
+            elif 'transfer' in kind_text:
+                amount = getattr(transaction, 'total_in_base_currency', 0) or 0
+                kind = TradingTransaction.Kind.CASHIN if float(amount) >= 0 else TradingTransaction.Kind.CASHOUT
+            else:
+                kind = TradingTransaction.Kind.OTHER
+        elif transaction_type_id in (100, 107, 114):
+            kind = TradingTransaction.Kind.DIVIDEND
+        elif transaction_type_id is not None and 200 <= transaction_type_id <= 299:
+            amount = getattr(transaction, 'total_in_base_currency', 0) or 0
+            kind = TradingTransaction.Kind.CASHIN if float(amount) >= 0 else TradingTransaction.Kind.CASHOUT
+        elif transaction.is_buy:
+            kind = TradingTransaction.Kind.BUY
+        elif transaction.is_sell:
+            kind = TradingTransaction.Kind.SELL
+        else:
+            kind = TradingTransaction.Kind.OTHER
+        defaults = {
+            'timestamp': timestamp,
+            'broker_instrument_id': str(transaction.product_id or ''),
+            'side': (
+                TradingTransaction.Side.BUY if transaction.is_buy
+                else TradingTransaction.Side.SELL if transaction.is_sell
+                else TradingTransaction.Side.OTHER
+            ),
+            'kind': kind,
+            'quantity': Decimal(str(transaction.quantity)),
+            'price': Decimal(str(transaction.price)),
+            'currency': getattr(product, 'currency', '') or base_currency,
+            'currency_exchange_fee': (
+                Decimal(str(transaction.auto_fx_fee_in_base_currency))
+                if transaction.auto_fx_fee_in_base_currency else None
+            ),
+            'exchange_rate': (
+                Decimal(str(transaction.fx_rate)) if transaction.fx_rate else None
+            ),
+            'broker_transaction_fee': (
+                Decimal(str(transaction.fee_in_base_currency))
+                if transaction.fee_in_base_currency else None
+            ),
+            'broker_transaction_fee_currency': base_currency,
+        }
+        transaction_id = str(transaction.id) if transaction.id else None
+        if transaction_id is None:
+            TradingTransaction.objects.create(portfolio=portfolio, **defaults)
+        else:
+            TradingTransaction.objects.update_or_create(
+                portfolio=portfolio,
+                broker_transaction_id=transaction_id,
+                defaults=defaults,
+            )
+        synced_count += 1
+        if progress_callback and total:
+            percent = int(transaction_index * 100 / total)
+            if percent != last_percent or transaction_index == total:
+                progress_callback(percent, transaction_index, total)
+                last_percent = percent
+    return synced_count
+
+
+# Categories stored in the cash ledger; sweeps are internal bookkeeping and
+# are excluded (they would double-count cash already reflected in balances).
+_CASH_LEDGER_KINDS = {
+    CashMovementKind.DIVIDEND: CashMovementRecord.Kind.DIVIDEND,
+    CashMovementKind.DIVIDEND_TAX: CashMovementRecord.Kind.DIVIDEND_TAX,
+    CashMovementKind.CASHIN: CashMovementRecord.Kind.CASHIN,
+    CashMovementKind.CASHOUT: CashMovementRecord.Kind.CASHOUT,
+    CashMovementKind.FEE: CashMovementRecord.Kind.FEE,
+    CashMovementKind.INTEREST: CashMovementRecord.Kind.INTEREST,
+    CashMovementKind.FX: CashMovementRecord.Kind.FX,
+    CashMovementKind.UNKNOWN: CashMovementRecord.Kind.UNKNOWN,
+}
+
+
+def _persist_cash_movements(
+    portfolio: TradingPortfolio,
+    movements: list[Any],
+    account_info: Any,
+) -> int:
+    """Classify and store Degiro cash movements (dividends, taxes, cash in/out).
+
+    Each movement is classified from its multilanguage label by the
+    connector, converted to the account base currency using the account's
+    Degiro FX rates when available, and upserted on the broker movement id.
+    Internal sweeps and movements without an amount are skipped.
+    """
+    base_currency = account_info.base_currency
+    synced_count = 0
+    for movement in movements:
+        kind = classify_cash_movement(movement)
+        record_kind = _CASH_LEDGER_KINDS.get(kind)
+        if record_kind is None:  # SWEEP: internal bookkeeping
+            continue
+        if movement.change is None:
+            continue
+        timestamp = parse_datetime(movement.date)
+        if timestamp is None:
+            continue
+        if timezone.is_naive(timestamp):
+            timestamp = timezone.make_aware(timestamp)
+        if movement.currency == base_currency:
+            amount_in_base = Decimal(str(movement.change))
+        else:
+            converted = account_info.convert_to_base(
+                float(movement.change), movement.currency
+            )
+            amount_in_base = (
+                Decimal(str(round(converted, 8))) if converted is not None else None
+            )
+        defaults = {
+            "timestamp": timestamp,
+            "kind": record_kind,
+            "description": (movement.description or "")[:500],
+            "currency": movement.currency or base_currency,
+            "amount": Decimal(str(movement.change)),
+            "amount_in_base": amount_in_base,
+            "base_currency": base_currency,
+        }
+        CashMovementRecord.objects.update_or_create(
+            portfolio=portfolio,
+            broker_movement_id=str(movement.id),
+            defaults=defaults,
+        )
+        synced_count += 1
+    return synced_count
+
+
+def _persist_instruments(
+    platform: str,
+    records: list[Any],
+    exchanges: dict[str, Any],
+) -> int:
+    """Upsert the global instrument reference table from synced records.
+
+    Accepts transactions (``product_id`` + ``product``) or positions
+    (``id`` + ``product``). Each record carries its broker instrument id
+    and, when enriched, the product metadata; the exchange dictionary
+    resolves the product's ``exchangeId`` to a market name/MIC/country.
+    Records without product metadata are skipped.
+    """
+    synced_count = 0
+    for record in records:
+        product = getattr(record, "product", None)
+        if product is None:
+            continue
+        product_id = (
+            getattr(record, "product_id", None)
+            or getattr(record, "id", None)
+        )
+        if not product_id:
+            continue
+        exchange_id = str(getattr(product, "exchange_id", "") or "")
+        exchange = exchanges.get(exchange_id) if exchange_id else None
+        defaults = {
+            "name": getattr(product, "name", "") or "",
+            "ticker": getattr(product, "symbol", "") or "",
+            "isin": getattr(product, "isin", "") or "",
+            "currency": getattr(product, "currency", "") or "",
+            "market_name": getattr(exchange, "name", "") or "",
+            "market_mic": getattr(exchange, "mic_code", "") or "",
+            "market_country": getattr(exchange, "country", "") or "",
+        }
+        BrokerInstrument.objects.update_or_create(
+            platform=platform,
+            broker_instrument_id=str(product_id),
+            defaults=defaults,
+        )
+        synced_count += 1
+    return synced_count

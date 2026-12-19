@@ -1,0 +1,272 @@
+{% extends "base.html" %}
+
+{% block title %}Connexion broker — {{ account.name }} — Portfolio Manager{% endblock %}
+
+{% block content %}
+<div class="navbar">
+    <div class="navbar-content">
+        <h2>Portfolio Manager</h2>
+        {% include "partials/user_menu.html" %}
+    </div>
+</div>
+
+<div class="login-container">
+    <h1>Connexion à {{ account.platform_name }}</h1>
+    <p class="account-info">Compte: <strong>{{ account.name }}</strong></p>
+    <p>La connexion utilise les identifiants enregistrés. Pour les remplacer, utilisez la configuration du compte.</p>
+
+    {% if messages %}
+        {% for message in messages %}
+            <div class="alert alert-{{ message.tags }}">
+                {{ message }}
+            </div>
+        {% endfor %}
+    {% endif %}
+
+    {% if error_message %}
+        <div class="alert alert-error">
+            {{ error_message }}
+        </div>
+    {% endif %}
+
+    <form method="post" class="login-form">
+        {% csrf_token %}
+        <input type="hidden" name="return_to" value="{{ return_to|default:'login' }}">
+
+        {% if requires_2fa and 'totp' in two_factor_methods %}
+            <div class="form-group">
+                <label for="id_totp_code">Code TOTP</label>
+                <input type="text" 
+                       name="totp_code" 
+                       id="id_totp_code" 
+                       class="form-control"
+                       placeholder="Code à 6 chiffres"
+                       maxlength="6"
+                       required
+                       autofocus>
+                <small class="help-text">
+                    Saisissez le code à 6 chiffres de votre application d’authentification.
+                </small>
+            </div>
+        {% endif %}
+        {% if requires_2fa and 'sms' in two_factor_methods %}
+            <div class="form-group">
+                <label for="id_sms_code">Code reçu par SMS</label>
+                <input type="text" name="sms_code" id="id_sms_code" class="form-control"
+                       inputmode="numeric" autocomplete="one-time-code" required autofocus>
+            </div>
+        {% endif %}
+        {% if requires_2fa and 'email' in two_factor_methods %}
+            <div class="form-group">
+                <label for="id_email_code">Code reçu par e-mail</label>
+                <input type="text" name="email_code" id="id_email_code" class="form-control"
+                       autocomplete="one-time-code" required autofocus>
+            </div>
+        {% endif %}
+        {% if requires_2fa and 'in_app' in two_factor_methods %}
+            <p>Une demande de validation a été envoyée dans l’application du broker.</p>
+            <input type="hidden" name="in_app_approved" value="1">
+        {% endif %}
+
+        {% if requires_captcha %}
+            {% if captcha_site_key %}
+                <div class="form-group">
+                    <label>Vérification demandée par {{ account.platform_name }}</label>
+                    <div class="g-recaptcha" data-sitekey="{{ captcha_site_key }}" data-callback="captchaSolved"></div>
+                    <input type="hidden" name="captcha_solution" id="id_captcha_solution">
+                </div>
+                <script src="https://www.google.com/recaptcha/api.js" async defer></script>
+                <script>
+                    function captchaSolved(token) {
+                        document.getElementById('id_captcha_solution').value = token;
+                    }
+                </script>
+            {% elif captcha_image_data %}
+                <div class="form-group">
+                    <label for="id_captcha_solution">Recopiez le CAPTCHA demandé par {{ account.platform_name }}</label>
+                    <img src="{{ captcha_image_data }}" alt="CAPTCHA du broker">
+                    <input type="text" name="captcha_solution" id="id_captcha_solution" class="form-control" required autofocus>
+                </div>
+            {% else %}
+                <div class="alert alert-error">
+                    Le broker exige un CAPTCHA, mais n’a pas fourni de clé permettant de l’afficher ici.
+                    Ouvrez la page du broker dans un autre onglet, résolvez le challenge, puis relancez la synchronisation.
+                </div>
+            {% endif %}
+        {% endif %}
+
+        <div class="form-actions">
+            <button type="submit" class="btn-submit">
+                {% if requires_captcha %}Valider le CAPTCHA{% elif requires_2fa and 'in_app' in two_factor_methods %}J’ai approuvé la demande{% elif requires_2fa %}Valider le code{% else %}Se connecter{% endif %}
+            </button>
+            <a href="{% url 'trading_accounts:broker_credentials' account.pk %}" class="btn-cancel">Modifier les identifiants</a>
+            <a href="{% url 'trading_accounts:account_list' %}" class="btn-cancel">
+                Annuler
+            </a>
+        </div>
+    </form>
+
+    <div class="security-note">
+        <p>Les identifiants enregistrés sont chiffrés côté serveur.</p>
+        <p>Le token de session est également chiffré en base de données.</p>
+    </div>
+</div>
+
+<style>
+    .navbar {
+        background: white;
+        padding: 15px 0;
+        box-shadow: 0 2px 5px rgba(0, 0, 0, 0.1);
+        margin-bottom: 30px;
+    }
+
+    .navbar-content {
+        max-width: 1200px;
+        margin: 0 auto;
+        padding: 0 20px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+    }
+
+    .navbar h2 {
+        color: #333;
+    }
+
+    .navbar a {
+        color: #667eea;
+        text-decoration: none;
+        font-weight: 500;
+    }
+
+    .navbar a:hover {
+        text-decoration: underline;
+    }
+
+    .login-container {
+        background: white;
+        border-radius: 10px;
+        padding: 30px;
+        box-shadow: 0 5px 20px rgba(0, 0, 0, 0.1);
+        max-width: 500px;
+        margin: 0 auto;
+    }
+
+    .login-container h1 {
+        color: #333;
+        margin-bottom: 10px;
+        font-size: 24px;
+    }
+
+    .account-info {
+        color: #666;
+        margin-bottom: 25px;
+    }
+
+    .form-group {
+        margin-bottom: 20px;
+    }
+
+    .form-group label {
+        display: block;
+        color: #333;
+        font-weight: 600;
+        margin-bottom: 8px;
+    }
+
+    .form-control {
+        width: 100%;
+        padding: 12px;
+        border: 1px solid #ddd;
+        border-radius: 5px;
+        font-size: 14px;
+        transition: border-color 0.3s;
+    }
+
+    .form-control:focus {
+        outline: none;
+        border-color: #667eea;
+        box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.1);
+    }
+
+    .help-text {
+        display: block;
+        color: #999;
+        font-size: 12px;
+        margin-top: 5px;
+    }
+
+    .form-actions {
+        display: flex;
+        gap: 10px;
+        margin-top: 25px;
+    }
+
+    .btn-submit {
+        flex: 1;
+        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+        color: white;
+        padding: 12px;
+        border: none;
+        border-radius: 5px;
+        font-size: 14px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: transform 0.2s;
+    }
+
+    .btn-submit:hover {
+        transform: translateY(-2px);
+        box-shadow: 0 5px 15px rgba(102, 126, 234, 0.4);
+    }
+
+    .btn-cancel {
+        flex: 1;
+        background: #e8e8e8;
+        color: #333;
+        padding: 12px;
+        border-radius: 5px;
+        text-align: center;
+        text-decoration: none;
+        font-weight: 600;
+        transition: background 0.2s;
+    }
+
+    .btn-cancel:hover {
+        background: #d8d8d8;
+    }
+
+    .alert {
+        padding: 12px;
+        margin-bottom: 20px;
+        border-radius: 5px;
+        font-weight: 500;
+    }
+
+    .alert-success {
+        background: #d4edda;
+        color: #155724;
+        border: 1px solid #c3e6cb;
+    }
+
+    .alert-error {
+        background: #f8d7da;
+        color: #721c24;
+        border: 1px solid #f5c6cb;
+    }
+
+    .security-note {
+        margin-top: 25px;
+        padding: 15px;
+        background: #f0f7ff;
+        border-radius: 5px;
+        border-left: 4px solid #667eea;
+    }
+
+    .security-note p {
+        color: #555;
+        font-size: 13px;
+        margin: 5px 0;
+    }
+</style>
+{% endblock %}

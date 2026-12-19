@@ -1,0 +1,193 @@
+{% extends "base.html" %}
+
+{% block title %}Synchronisation — {{ job.account.name }}{% endblock %}
+
+{% block content %}
+<div class="navbar">
+    <div class="navbar-content">
+        <h2>Portfolio Manager</h2>
+        {% include "partials/user_menu.html" %}
+    </div>
+</div>
+
+<main class="sync-card" data-status-url="{{ status_url }}" data-origin-url="{{ job.origin_url }}">
+    <p class="eyebrow">{{ job.account.platform_name }} · {{ job.account.name }}</p>
+    <h1>Synchronisation du compte</h1>
+
+    {% if job.status == 'awaiting_auth' %}
+        <div class="notice">
+            <strong>Validation du broker requise</strong>
+            <p>{{ job.auth_error }}</p>
+        </div>
+        <form method="post" class="challenge-form">
+            {% csrf_token %}
+            {% if job.challenge_method == 'totp' %}
+                <label for="id_totp_code">Code TOTP</label>
+                <input id="id_totp_code" name="totp_code" type="text" inputmode="numeric"
+                       autocomplete="one-time-code" maxlength="6" required autofocus>
+                <small>Saisissez le code à 6 chiffres de votre application d’authentification.</small>
+            {% elif job.challenge_method == 'sms' %}
+                <label for="id_sms_code">Code reçu par SMS</label>
+                <input id="id_sms_code" name="sms_code" type="text" inputmode="numeric"
+                       autocomplete="one-time-code" required autofocus>
+            {% elif job.challenge_method == 'in_app' %}
+                <p>Une demande a été envoyée dans l’application du broker. Approuvez-la, puis continuez.</p>
+                <input type="hidden" name="in_app_approved" value="1">
+            {% elif job.challenge_method == 'captcha' %}
+                {% if job.captcha_site_key %}
+                    <div class="g-recaptcha" data-sitekey="{{ job.captcha_site_key }}" data-callback="captchaSolved"></div>
+                    <input type="hidden" name="captcha_solution" id="id_captcha_solution">
+                    <script src="https://www.google.com/recaptcha/api.js" async defer></script>
+                    <script>
+                        function captchaSolved(token) {
+                            document.getElementById('id_captcha_solution').value = token;
+                        }
+                    </script>
+                {% elif job.captcha_image_data %}
+                    <label for="id_captcha_solution">Recopiez le CAPTCHA</label>
+                    <img src="{{ job.captcha_image_data }}" alt="CAPTCHA du broker">
+                    <input id="id_captcha_solution" name="captcha_solution" type="text" required autofocus>
+                {% else %}
+                    <p>Le broker a demandé un CAPTCHA, mais n’a pas fourni de support affichable dans l’application.</p>
+                {% endif %}
+            {% endif %}
+            <div class="actions">
+                <button type="submit" class="primary">Valider et reprendre</button>
+                <button type="submit" name="cancel" value="1" formnovalidate class="secondary">Annuler</button>
+            </div>
+        </form>
+    {% else %}
+        <div class="progress-area" aria-live="polite">
+            <div class="spinner" id="spinner"></div>
+            <p id="progress-message">{{ job.progress_message }}</p>
+            <div class="progress-track"><div class="progress-bar" id="progress-bar"></div></div>
+            <p class="progress-detail" id="progress-detail">
+                {% if job.status == 'queued' %}Préparation de la synchronisation…{% endif %}
+            </p>
+            <ul class="stage-list" id="stage-list">
+                {% for stage in stages %}
+                    <li class="stage" data-stage="{{ stage.code }}">
+                        <span class="stage-icon" data-role="icon"></span>
+                        <span class="stage-label">{{ stage.label }}</span>
+                    </li>
+                {% endfor %}
+            </ul>
+        </div>
+        <div class="result" id="result" hidden></div>
+        <a class="secondary return-link" id="return-link" href="{{ job.origin_url }}">Retour à la page précédente</a>
+    {% endif %}
+</main>
+
+<style>
+    .sync-card { max-width: 650px; margin: 48px auto; padding: 34px; background: #fff; border-radius: 12px; box-shadow: 0 8px 30px #1e293b18; }
+    .eyebrow { color: #64748b; font-size: 13px; margin: 0 0 8px; }
+    .sync-card h1 { margin: 0 0 26px; color: #1e293b; }
+    .progress-area { text-align: center; padding: 12px 0 24px; }
+    .spinner { width: 42px; height: 42px; margin: 0 auto 18px; border: 4px solid #e2e8f0; border-top-color: #667eea; border-radius: 50%; animation: spin .9s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .progress-track { height: 9px; overflow: hidden; background: #e9edf5; border-radius: 8px; }
+    .progress-bar { width: 34%; height: 100%; background: linear-gradient(90deg, #667eea, #805ad5); border-radius: inherit; animation: move 1.5s ease-in-out infinite alternate; }
+    @keyframes move { from { transform: translateX(-10%); } to { transform: translateX(210%); } }
+    .progress-detail, .challenge-form small { color: #64748b; }
+    .stage-list { list-style: none; margin: 22px 0 0; padding: 0; text-align: left; max-width: 340px; margin-left: auto; margin-right: auto; }
+    .stage { display: flex; align-items: center; gap: 10px; padding: 5px 0; color: #94a3b8; font-size: 14px; }
+    .stage-icon { width: 18px; height: 18px; flex: none; border: 2px solid #cbd5e1; border-radius: 50%; box-sizing: border-box; }
+    .stage.current { color: #1e293b; font-weight: 600; }
+    .stage.current .stage-icon { border-color: #667eea; border-top-color: transparent; animation: spin .9s linear infinite; }
+    .stage.done { color: #166534; }
+    .stage.done .stage-icon { border-color: #16a34a; background: #16a34a; position: relative; }
+    .stage.done .stage-icon::after { content: "✓"; color: #fff; font-size: 12px; line-height: 15px; display: block; text-align: center; }
+    .notice { padding: 15px 18px; margin-bottom: 22px; color: #7c4a03; background: #fff7e6; border: 1px solid #f4d38b; border-radius: 8px; }
+    .notice p { margin: 6px 0 0; }
+    .challenge-form label { display: block; margin: 18px 0 7px; font-weight: 600; }
+    .challenge-form input[type="text"] { box-sizing: border-box; width: 100%; max-width: 380px; padding: 11px; border: 1px solid #cbd5e1; border-radius: 6px; }
+    .challenge-form img { display: block; max-width: 100%; margin: 12px 0; }
+    .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 24px; }
+    .primary, .secondary { display: inline-block; padding: 10px 15px; border: 0; border-radius: 6px; text-decoration: none; font-weight: 600; cursor: pointer; }
+    .primary { color: white; background: #596fe2; }
+    .secondary { color: #334155; background: #e9edf5; }
+    .return-link { margin-top: 8px; }
+    .result { margin: 18px 0; padding: 14px; border-radius: 7px; }
+    .result.success { color: #166534; background: #ecfdf3; }
+    .result.failure { color: #991b1b; background: #fef2f2; }
+</style>
+
+{% if job.status != 'awaiting_auth' %}
+<script>
+(() => {
+    const root = document.querySelector('.sync-card');
+    const statusUrl = root.dataset.statusUrl;
+    const result = document.getElementById('result');
+    const bar = document.getElementById('progress-bar');
+    const spinner = document.getElementById('spinner');
+    const returnLink = document.getElementById('return-link');
+    const detail = document.getElementById('progress-detail');
+    const stageOrder = ['connect', 'positions', 'download', 'transactions', 'cash_movements', 'instruments', 'done'];
+    let redirected = false;
+
+    function renderStages(currentStage) {
+        const currentIndex = stageOrder.indexOf(currentStage || '');
+        document.querySelectorAll('#stage-list .stage').forEach((item) => {
+            const index = stageOrder.indexOf(item.dataset.stage);
+            item.classList.remove('current', 'done');
+            if (currentIndex === -1 || index < currentIndex) {
+                item.classList.add('done');
+            } else if (index === currentIndex) {
+                item.classList.add('current');
+            }
+        });
+    }
+
+    async function refresh() {
+        try {
+            const response = await fetch(statusUrl, {headers: {'Accept': 'application/json'}, cache: 'no-store'});
+            if (!response.ok) return;
+            const job = await response.json();
+            document.getElementById('progress-message').textContent = job.progress_message;
+            if (job.stage) renderStages(job.stage);
+            if (job.progress_percent !== undefined) {
+                bar.style.animation = 'none';
+                bar.style.width = `${job.progress_percent}%`;
+                detail.textContent = `${job.progress_percent}%`;
+            }
+            if (job.status === 'awaiting_auth') {
+                window.location.reload();
+                return;
+            }
+            if (job.status === 'succeeded') {
+                spinner.hidden = true;
+                renderStages('done');
+                bar.style.animation = 'none';
+                bar.style.width = '100%';
+                result.hidden = false;
+                result.className = 'result success';
+                const count = job.positions_synced ?? job.transactions_synced ?? 0;
+                result.textContent = `Synchronisation terminée : ${count} élément(s) récupéré(s). Retour à la page précédente…`;
+                detail.textContent = '';
+                if (!redirected) {
+                    redirected = true;
+                    window.setTimeout(() => { window.location.assign(job.origin_url); }, 2500);
+                }
+                return;
+            }
+            if (job.status === 'failed') {
+                spinner.hidden = true;
+                result.hidden = false;
+                result.className = 'result failure';
+                result.textContent = job.error_message || 'La synchronisation a échoué.';
+                detail.textContent = 'Vous pouvez revenir à la page précédente et réessayer.';
+                return;
+            }
+            detail.textContent = job.status === 'queued' ? 'La tâche démarre…' : 'Le broker traite la demande…';
+        } catch (_) {
+            detail.textContent = 'Connexion à la page de suivi interrompue; nouvelle tentative…';
+        }
+    }
+
+    refresh();
+    renderStages('{{ job.stage }}');
+    window.setInterval(refresh, 1200);
+})();
+</script>
+{% endif %}
+{% endblock %}

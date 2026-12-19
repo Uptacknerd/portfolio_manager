@@ -1,0 +1,152 @@
+{% extends 'base.html' %}
+{% block title %}Mes positions — Portfolio Manager{% endblock %}
+{% block content %}
+<style>
+  .positions-page { max-width: 1200px; }
+  .positions-heading {
+    margin-bottom: 28px;
+    padding: 28px 32px;
+    border: 1px solid rgba(255,255,255,.62);
+    border-radius: 16px;
+    background: linear-gradient(120deg, #fff 0%, #f5f7ff 100%);
+    box-shadow: 0 12px 30px rgba(34, 42, 75, .12);
+  }
+  .positions-heading h1 { margin: 0 0 8px; color: #252d43; text-align: left; }
+  .positions-heading p { color: #68728a; }
+  .position-group {
+    margin: 22px 0;
+    overflow: hidden;
+    border: 1px solid #e3e7f0;
+    border-radius: 14px;
+    background: #fff;
+    box-shadow: 0 5px 18px rgba(34, 42, 75, .07);
+  }
+  .position-group h2 {
+    margin: 0 !important;
+    padding: 16px 20px;
+    border-bottom: 1px solid #e8ebf3;
+    background: #f7f8fc;
+    color: #30394f;
+    font-size: 19px;
+  }
+  .position-group h2 small { color: #7b8498; font-size: 14px; font-weight: 500; }
+  .position-table { width: 100%; border-collapse: separate !important; border-spacing: 0; text-align: left; }
+  .position-table th {
+    padding: 12px 16px;
+    background: #eef1f8;
+    color: #5c657b;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: .045em;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+  .position-table th button {
+    width: auto;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    letter-spacing: inherit;
+    text-align: left;
+    text-transform: inherit;
+    cursor: pointer;
+  }
+  .position-table th button:hover { color: #435bc2; }
+  .position-table th button:focus-visible { outline: 2px solid #667eea; outline-offset: 3px; }
+  .sort-indicator { display: inline-block; min-width: 1em; margin-left: 4px; color: #5268d8; }
+  .position-table td { padding: 14px 16px; border-bottom: 1px solid #edf0f5; color: #3b4355; }
+  .position-table tbody tr:nth-child(odd) { background: #fff; }
+  .position-table tbody tr:nth-child(even) { background: #f6f8fc; }
+  .position-table tbody tr { transition: background-color .15s ease; }
+  .position-table tbody tr:hover { background: #edf2ff; }
+  .position-table tbody tr:last-child td { border-bottom: 0; }
+  .position-empty { padding: 18px 20px; color: #778096; }
+  .cash-list { padding: 8px 20px 14px 40px; color: #3b4355; }
+  .cash-list li { padding: 9px 8px; }
+  .cash-list li:nth-child(even) { background: #f6f8fc; }
+  @media (max-width: 700px) {
+    .positions-heading { padding: 22px; }
+    .position-table th, .position-table td { padding: 11px 12px; }
+  }
+</style>
+<div class="navbar">
+  <div class="navbar-content">
+    <h2>Portfolio Manager</h2>
+    <div style="display:flex;align-items:center;gap:20px;flex-wrap:wrap">
+      <a href="{% url 'trading_accounts:account_list' %}" style="font-weight:600">← Comptes de trading</a>
+      {% include 'partials/user_menu.html' %}
+    </div>
+  </div>
+</div>
+<main class="dashboard positions-page">
+  <header class="positions-heading">
+    <h1>Mes positions en cours</h1>
+    <p>Positions consolidées sur tous vos comptes de trading.</p>
+  </header>
+  {% for key, title in position_groups.items %}
+    <section class="position-group">
+      <h2 style="margin-bottom:12px">{% if key == 'cash' %}Liquidités{% elif key == 'stock' %}Actions{% elif key == 'forex' %}Forex{% else %}Crypto{% endif %} <small>({{ title|length }})</small></h2>
+      {% if title %}
+      {% if key == 'cash' %}<ul class="cash-list">{% for cash in title %}<li>{{ cash.account.name }} — {{ cash.amount_display }} {{ cash.currency }}{% if cash.snapshot_at %} <small>(au {{ cash.snapshot_at|date:'d/m/Y H:i' }})</small>{% endif %}</li>{% endfor %}</ul>{% else %}
+      <div style="overflow-x:auto"><table class="position-table"{% if key == 'stock' %} data-sortable="true"{% endif %}>
+        <thead><tr>
+          {% if key == 'stock' %}
+          <th><button type="button" data-sort-column="0" aria-label="Trier par instrument" aria-sort="none">Instrument<span class="sort-indicator" aria-hidden="true"></span></button></th>
+          <th><button type="button" data-sort-column="1" aria-label="Trier par ticker" aria-sort="none">Ticker<span class="sort-indicator" aria-hidden="true"></span></button></th>
+          <th><button type="button" data-sort-column="2" aria-label="Trier par compte" aria-sort="none">Compte<span class="sort-indicator" aria-hidden="true"></span></button></th>
+          <th><button type="button" data-sort-column="3" aria-label="Trier par quantité" aria-sort="none">Quantité<span class="sort-indicator" aria-hidden="true"></span></button></th>
+          <th><button type="button" data-sort-column="4" aria-label="Trier par cours" aria-sort="none">Cours<span class="sort-indicator" aria-hidden="true"></span></button></th>
+          <th><button type="button" data-sort-column="5" aria-label="Trier par valeur" aria-sort="none">Valeur<span class="sort-indicator" aria-hidden="true"></span></button></th>
+          <th><button type="button" data-sort-column="6" aria-label="Trier par P/L latente" aria-sort="none">P/L latente<span class="sort-indicator" aria-hidden="true"></span></button></th>
+          {% else %}
+          <th>Instrument</th><th>Ticker</th><th>Compte</th><th>Quantité</th><th>Cours</th><th>Valeur</th><th>P/L latente</th>
+          {% endif %}
+        </tr></thead>
+        <tbody>{% for position in title %}<tr>
+          <td data-sort-value="{{ position.name|lower }}">{{ position.name }}</td><td data-sort-value="{{ position.ticker|default:'—'|lower }}">{{ position.ticker|default:'—' }}</td><td data-sort-value="{{ position.portfolio.name|lower }}">{{ position.account.name }} · {{ position.portfolio.name }}</td>
+          <td data-sort-value="{{ position.quantity }}">{{ position.quantity_display }}</td><td data-sort-value="{{ position.current_price|default_if_none:'' }}">{{ position.current_price_display }} {{ position.currency }}</td>
+          <td data-sort-value="{{ position.market_value|default_if_none:'' }}">{{ position.market_value_display }} {{ position.currency }}</td><td data-sort-value="{{ position.unrealized_pl|default_if_none:'' }}">{{ position.unrealized_pl_display }} {{ position.currency }}</td>
+        </tr>{% endfor %}</tbody>
+      </table></div>
+      {% endif %}
+      {% else %}<p class="position-empty">Aucune position dans cette catégorie.</p>{% endif %}
+    </section>
+  {% empty %}<p>Aucune position en cours. Synchronisez vos comptes pour les afficher.</p>{% endfor %}
+</main>
+<script>
+  document.querySelectorAll('table[data-sortable="true"]').forEach((table) => {
+    const body = table.tBodies[0];
+    if (!body) return;
+    table.querySelectorAll('th button[data-sort-column]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const column = Number(button.dataset.sortColumn);
+        const ascending = button.getAttribute('aria-sort') !== 'ascending';
+        const rows = Array.from(body.rows);
+        const collator = new Intl.Collator('fr', { numeric: true, sensitivity: 'base' });
+        rows.sort((a, b) => {
+          const aCell = a.cells[column];
+          const bCell = b.cells[column];
+          const aValue = aCell.dataset.sortValue ?? aCell.textContent.trim();
+          const bValue = bCell.dataset.sortValue ?? bCell.textContent.trim();
+          if (!aValue && bValue) return 1;
+          if (aValue && !bValue) return -1;
+          const aNumber = aValue === '' ? NaN : Number(aValue);
+          const bNumber = bValue === '' ? NaN : Number(bValue);
+          const result = Number.isNaN(aNumber) || Number.isNaN(bNumber)
+            ? collator.compare(aValue, bValue)
+            : aNumber - bNumber;
+          return ascending ? result : -result;
+        });
+        rows.forEach((row) => body.appendChild(row));
+        table.querySelectorAll('th button[data-sort-column]').forEach((other) => {
+          const active = other === button;
+          other.setAttribute('aria-sort', active ? (ascending ? 'ascending' : 'descending') : 'none');
+          other.querySelector('.sort-indicator').textContent = active ? (ascending ? '↑' : '↓') : '';
+        });
+      });
+    });
+  });
+</script>
+{% endblock %}
