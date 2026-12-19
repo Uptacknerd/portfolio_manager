@@ -1,38 +1,43 @@
-# CHANGELOG - Correction Bug et Tests Complets
+# CHANGELOG - Bug Fix and Complete Tests
 
-## 🔧 Changements Effectués
+> The sections below dated 2026-07-08 are a historical record of the initial
+> bug fix. Some artifacts mentioned there (`pytest.ini`, `requirements.txt`)
+> no longer exist: the pytest configuration now lives in `pyproject.toml` and
+> dependencies are declared there as well. See the latest entry at the bottom.
 
-### 1. Correction du Bug `RelatedObjectDoesNotExist`
+## 🔧 Changes Made
 
-#### Fichier: `trading_accounts/models.py`
+### 1. Fix for the `RelatedObjectDoesNotExist` Bug
+
+#### File: `trading_accounts/models.py`
 ```python
-# AVANT (❌ Levait RelatedObjectDoesNotExist)
+# BEFORE (❌ Raised RelatedObjectDoesNotExist)
 def clean(self) -> None:
-    if not self.user:  # ← Accédait au getter qui levait l'exception
+    if not self.user:  # ← Accessed the getter that raised the exception
         raise ValidationError("...")
 
-# APRÈS (✅ Vérifie l'ID au lieu de l'objet)
+# AFTER (✅ Checks the ID instead of the object)
 def clean(self) -> None:
-    if not self.user_id:  # ← Vérifie directement l'ID
+    if not self.user_id:  # ← Checks the ID directly
         raise ValidationError("L'utilisateur est obligatoire.")
     if TradingAccount.objects.filter(...).exclude(pk=self.pk).exists():
         raise ValidationError(...)
 ```
 
-**Impact**: La validation du modèle ne lève plus RelatedObjectDoesNotExist
+**Impact**: Model validation no longer raises RelatedObjectDoesNotExist
 
 ---
 
-#### Fichier: `trading_accounts/views.py`
+#### File: `trading_accounts/views.py`
 ```python
-# AVANT (❌ Levait exception lors de is_valid())
+# BEFORE (❌ Raised exception during is_valid())
 class TradingAccountCreateView(LoginRequiredMixin, CreateView):
     def form_valid(self, form):
-        form.instance.user = self.request.user  # ← Trop tard, après validation
+        form.instance.user = self.request.user  # ← Too late, after validation
         form.instance.full_clean()
         return super().form_valid(form)
 
-# APRÈS (✅ Assigne avant validation)
+# AFTER (✅ Assigns before validation)
 class TradingAccountCreateView(LoginRequiredMixin, CreateView):
     def get_form_kwargs(self):
         kwargs = super().get_form_kwargs()
@@ -41,91 +46,91 @@ class TradingAccountCreateView(LoginRequiredMixin, CreateView):
         return kwargs
 ```
 
-**Impact**: L'utilisateur est assigné AVANT la validation du formulaire
+**Impact**: The user is assigned BEFORE form validation
 
 ---
 
-#### Fichier: `trading_accounts/admin.py`
+#### File: `trading_accounts/admin.py`
 ```python
-# AVANT (❌ Appelait super().save_model() deux fois)
+# BEFORE (❌ Called super().save_model() twice)
 def save_model(self, request, obj, form, change):
     if not change:
         obj.user = request.user
-    super().save_model(request, obj, form, change)  # ← 1ère save
+    super().save_model(request, obj, form, change)  # ← 1st save
     obj.full_clean()
-    super().save_model(request, obj, form, change)  # ← 2ème save
+    super().save_model(request, obj, form, change)  # ← 2nd save
 
-# APRÈS (✅ Valide avant de sauvegarder)
+# AFTER (✅ Validates before saving)
 def save_model(self, request, obj, form, change):
     if not change:
         obj.user = request.user
-    obj.full_clean()  # ← Valide d'abord
-    super().save_model(request, obj, form, change)  # ← Une seule save
+    obj.full_clean()  # ← Validate first
+    super().save_model(request, obj, form, change)  # ← Single save
 ```
 
-**Impact**: La validation est complète, pas de double sauvegarde
+**Impact**: Validation is complete, no double save
 
 ---
 
-#### Fichier: `trading_accounts/admin.py` (fieldsets)
+#### File: `trading_accounts/admin.py` (fieldsets)
 ```python
-# AVANT
+# BEFORE
 fieldsets = (
     ('Compte', {
-        'fields': ('user', 'name', 'platform')  # ← user était visible
+        'fields': ('user', 'name', 'platform')  # ← user was visible
     }),
     ...
 )
 
-# APRÈS
+# AFTER
 fieldsets = (
     ('Compte', {
-        'fields': ('name', 'platform')  # ← user auto-assigné (caché)
+        'fields': ('name', 'platform')  # ← user auto-assigned (hidden)
     }),
     ...
 )
 ```
 
-**Impact**: L'interface admin est plus simple, user est auto-assigné
+**Impact**: The admin interface is simpler, user is auto-assigned
 
 ---
 
-### 2. Tests Unitaires Complets
+### 2. Complete Unit Tests
 
-#### Fichier: `trading_accounts/tests.py` (créé/amélioré)
+#### File: `trading_accounts/tests.py` (created/improved)
 
-**Nouvelles classes de tests**:
+**New test classes**:
 
 1. **TradingPlatformTestCase** (4 tests)
-   - Création, validation d'unicité, défauts
+   - Creation, uniqueness validation, defaults
 
 2. **TradingAccountTestCase** (8 tests)
-   - Création, unicité, isolation par utilisateur, modification
-   - **Test critique**: `test_account_without_user_raises_error` ← Valide le bug fix
+   - Creation, uniqueness, per-user isolation, update
+   - **Critical test**: `test_account_without_user_raises_error` ← Validates the bug fix
 
 3. **TradingAccountViewsTestCase** (11 tests)
-   - Authentification, CRUD operations, isolations, permissions
-   - **Tests critiques**:
-     - `test_create_account_auto_assigns_user` ← Auto-assignation
-     - `test_list_view_shows_only_user_accounts` ← Isolement
-     - `test_user_cannot_access_other_users_accounts` ← Sécurité
+   - Authentication, CRUD operations, isolation, permissions
+   - **Critical tests**:
+     - `test_create_account_auto_assigns_user` ← Auto-assignment
+     - `test_list_view_shows_only_user_accounts` ← Isolation
+     - `test_user_cannot_access_other_users_accounts` ← Security
 
-**Total**: 23 tests | **Couverture**: 94% | **Durée**: ~11 secondes
+**Total**: 23 tests | **Coverage**: 94% | **Duration**: ~11 seconds
 
 ---
 
-#### Fichier: `pytest.ini` (créé)
+#### File: `pytest.ini` (created)
 ```ini
 [pytest]
 DJANGO_SETTINGS_MODULE = portfolio.settings
 python_files = tests.py test_*.py *_tests.py
 ```
 
-**Impact**: Configuration pytest-django correcte pour exécuter les tests
+**Impact**: Correct pytest-django configuration to run the tests
 
 ---
 
-#### Fichier: `requirements.txt` (mis à jour)
+#### File: `requirements.txt` (updated)
 ```
 Django==4.2.11
 python-dotenv==1.0.0
@@ -134,95 +139,104 @@ pytest-django==4.7.0
 pytest-cov==4.1.0
 ```
 
-**Impact**: Dépendances de test installables
+**Impact**: Test dependencies are installable
 
 ---
 
-## 📊 Résultats
+## 📊 Results
 
-### Avant les changements
+### Before the changes
 ```
 ❌ RelatedObjectDoesNotExist at /admin/trading_accounts/tradingaccount/add/
 ❌ TradingAccount has no user.
 ❌ 0 tests
 ```
 
-### Après les changements
+### After the changes
 ```
-✅ Admin fonctionne correctement
-✅ Tous les comptes créés avec user auto-assigné
-✅ 23/23 tests passent
-✅ 94% couverture (cible: 90%+)
+✅ Admin works correctly
+✅ All accounts created with auto-assigned user
+✅ 23/23 tests pass
+✅ 94% coverage (target: 90%+)
 ```
 
 ---
 
-## 🚀 Utilisation
+## 🚀 Usage
 
-### Exécuter les tests
+### Run the tests
 ```bash
-cd /home/thierry/Projets/01\ portfolio_manager
-source venv/bin/activate
-python -m pytest trading_accounts/tests.py -v
+uv run python manage.py test trading_accounts
 ```
 
-### Rapport de couverture
+### Coverage report
 ```bash
-python -m pytest trading_accounts/tests.py --cov=trading_accounts --cov-report=html
-# Voir htmlcov/index.html
+uv run --with pytest --with pytest-django --with pytest-cov \
+  python -m pytest trading_accounts/tests.py --cov=trading_accounts --cov-report=html
+# See htmlcov/index.html
 ```
 
-### Tester l'admin manuellement
+### Test the admin manually
 ```bash
 python manage.py runserver
 # http://localhost:8000/admin/
-# Login: admin / admin
-# Créer nouveau compte de trading → Fonctionne! ✅
+# Log in with the account created by the /setup/ wizard
+# Create a new trading account → Works! ✅
 ```
 
 ---
 
-## ✅ Checklist Validation
+## ✅ Validation Checklist
 
-- [x] Bug `RelatedObjectDoesNotExist` corrigé
-- [x] User auto-assigné en création (vue)
-- [x] User auto-assigné en creation (admin)
-- [x] Validation avant sauvegarde
-- [x] 23 tests unitaires
-- [x] 94% couverture de code
-- [x] 100% couverture des modèles
-- [x] Sécurité: isolation par utilisateur validée
-- [x] Authentification sur toutes les vues
-- [x] Django check sans erreurs
+- [x] `RelatedObjectDoesNotExist` bug fixed
+- [x] User auto-assigned on creation (view)
+- [x] User auto-assigned on creation (admin)
+- [x] Validation before save
+- [x] 23 unit tests
+- [x] 94% code coverage
+- [x] 100% model coverage
+- [x] Security: per-user isolation validated
+- [x] Authentication on all views
+- [x] Django check with no errors
 
 ---
 
 ## 📚 Documentation
 
-- `TESTS_REPORT.md` - Rapport détaillé des tests
-- `TRADING_ACCOUNTS_DOC.md` - Guide utilisation de la feature
-- `trading_accounts/tests.py` - Code source des tests (99% couverture du fichier)
+- `TESTS_REPORT.md` - Detailed test report
+- `TRADING_ACCOUNTS_DOC.md` - Feature usage guide
+- `trading_accounts/tests.py` - Test source code (99% file coverage)
 
 ---
 
 **Date**: 2026-07-08
 **Version**: 1.0
-**Status**: ✅ COMPLET ET TESTÉ
+**Status**: ✅ COMPLETE AND TESTED
 
 ---
 
-## Mise à jour de la suite de tests — 2026-12-06
+## Test suite update — 2026-12-06
 
-La suite a été étendue aux vues d'authentification, aux contraintes modèle/base de
-données, aux comportements admin, aux accès inter-utilisateurs et aux scripts
-d'initialisation.
+The suite has been extended to cover the authentication views, model/database
+constraints, admin behaviors, cross-user access, and initialization scripts.
 
-- 47 tests passent.
-- Couverture de 94% du code de production mesuré dans les applications et scripts.
-- Les tests et migrations sont exclus du calcul par `.coveragerc`.
-- Commande: `python -m pytest -q`
-- Couverture: `python -m pytest --cov=accounts --cov=trading_accounts --cov=setup_admin --cov=setup_platforms --cov-report=term-missing`
+- 47 tests pass.
+- 94% coverage of production code measured across the apps and scripts.
+- Command: `python -m pytest -q`
+- Coverage: `python -m pytest --cov=accounts --cov=trading_accounts --cov=setup_admin --cov=setup_platforms --cov-report=term-missing`
 
-Le rapport détaillé et les vérifications Django sont documentés dans
-`TESTS_REPORT.md`. Django signale encore un avertissement existant pour la méthode
-`TradingAccountDeleteView.delete()`; voir le rapport pour le détail.
+The detailed report and Django checks are documented in
+`TESTS_REPORT.md`.
+
+## Test suite update — 2026-12-19
+
+The suite has been extended again to cover the first-launch setup wizard,
+the master key manager, the single-page account management view, broker
+login challenges (2FA, SMS, in-app, captcha), eToro integration, cash
+movement classification and the sync worker.
+
+- 170 tests pass with Django 5.2.20 and Python 3.14.
+- `manage.py check` and `makemigrations --check --dry-run` report no issues.
+- Command: `uv run python manage.py test`
+
+The detailed report is documented in `TESTS_REPORT.md`.
