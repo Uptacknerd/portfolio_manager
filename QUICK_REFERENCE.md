@@ -1,73 +1,73 @@
 # Quick Reference - Portfolio Manager
 
-## 🚀 Démarrage rapide
+## 🚀 Quick Start
 
 ```bash
-# Activer l'environnement
+# Activate the environment
 source venv/bin/activate
 
-# Lancer le serveur
+# Start the server
 python manage.py runserver
 
-# URL de login
+# Login URL (after the /setup/ wizard created the admin account)
 http://localhost:8000/login/
-Credentials: admin / admin
 
-# Nouvelles URLs ✨
-http://localhost:8000/dashboard/           # Tableau de bord
-http://localhost:8000/trading-accounts/    # Gestion des comptes
+# Key URLs
+http://localhost:8000/setup/               # First-launch setup wizard
+http://localhost:8000/dashboard/           # Dashboard
+http://localhost:8000/trading-accounts/    # Account management
 ```
 
-## 📋 Conventions clés
+## 📋 Key Conventions
 
-| Aspect | Règle |
+| Aspect | Rule |
 |--------|-------|
-| **Type Hints** | Obligatoires pour fonctions publiques |
+| **Type Hints** | Required for public functions |
 | **Line Length** | Max 100 chars (Black formatter) |
-| **Docstrings** | Google-style obligatoires |
-| **Naming** | `snake_case` (foncs), `PascalCase` (classes) |
-| **Tests** | 90%+ couverture MINIMUM |
+| **Docstrings** | Google-style required |
+| **Naming** | `snake_case` (functions), `PascalCase` (classes) |
+| **Tests** | 90%+ coverage MINIMUM |
 | **Imports** | stdlib → 3rd-party → local (isort) |
-| **CRUD** | Utiliser CBV (ListView, CreateView, UpdateView, DeleteView) |
+| **CRUD** | Use CBVs (ListView, CreateView, UpdateView, DeleteView) |
 
-## 🗂️ Structure clé
+## 🗂️ Key Structure
 
 ```
-positions/
-├── models.py          # Modèles ORM
-├── views.py           # Vues Django
-├── services/          # Logique métier (Service Layer)
-├── api/
-│   ├── serializers.py # DRF Serializers
-│   └── views.py       # API endpoints
-└── tests/             # Tests unitaires
-trading_accounts/      # ✨ NOUVEAU - Gestion des comptes
-├── models.py          # TradingPlatform, TradingAccount
-├── views.py           # CRUD CBV
+portfolio/             # Django project (settings, urls, db)
+accounts/              # Authentication app
+├── views.py           # Login, logout, dashboard
+├── setup_views.py     # First-launch setup wizard (/setup/)
+├── middleware.py      # Setup-required redirect
+└── tests.py
+trading_accounts/      # Trading account management app
+├── models.py          # TradingAccount, TradingPortfolio, Position,
+│                      # TradingTransaction, CashMovementRecord,
+│                      # BrokerInstrument, TradingAccountSyncJob
+├── views.py           # CRUD + single management page + sync progress
+├── broker_service.py  # Broker synchronization orchestration (service layer)
+├── sync_jobs.py       # Background sync worker
+├── encryption.py      # Fernet encryption of broker credentials
+├── key_manager.py     # Master key (key file, first launch)
 ├── admin.py           # Admin interface
 ├── urls.py
-└── templates/
-
-
-integrations/
-├── brokers/           # Clients API (Binance, Kraken, etc.)
-│   └── *_client.py
-├── llm/               # Clients LLM (OpenAI, Claude, etc.)
-│   └── *_client.py
-└── cache/             # Redis, caching
+└── tests.py
+templates/             # Django templates (base, accounts, trading_accounts)
+packages/connectors/   # Broker connectors (degiro_api, boursedirect_api,
+                       # etoro_api, connector contract)
+packages/collectors/   # Data collectors (investing_api)
 ```
 
-## ⚙️ Commandes essentielles
+## ⚙️ Essential Commands
 
-> 💡 Au premier lancement, le tunnel de configuration `/setup/` remplace les
-> commandes d'installation (migrations, compte admin, plateformes).
+> 💡 On first launch, the `/setup/` configuration wizard replaces the
+> installation commands (migrations, admin account, platforms).
 
 ```bash
 # Database
 python manage.py makemigrations
 python manage.py migrate
 
-# Admin (optionnel — le tunnel /setup/ le fait à votre place)
+# Admin (optional — the /setup/ wizard does it for you)
 python setup_admin.py
 python manage.py changepassword admin
 python manage.py createsuperuser
@@ -81,51 +81,48 @@ pylint **/*.py                  # Lint
 isort .                        # Sort imports
 ```
 
-## 🔐 Sécurité
+## 🔐 Security
 
-| ❌ Interdit | ✅ À Faire |
+| ❌ Forbidden | ✅ Do Instead |
 |-----------|-----------|
-| API keys en code | Utiliser `.env` |
-| Passwords en git | .gitignore + env vars |
-| Raw SQL queries | Django ORM exclusivement |
-| Pas de validation | Django validators + ORM |
-| Appels API réels en tests | Mocks avec `responses` |
+| API keys in code | Use `.env` |
+| Passwords in git | .gitignore + env vars |
+| Raw SQL queries | Django ORM exclusively |
+| No validation | Django validators + ORM |
+| Real API calls in tests | Mocks with `responses` |
 
-## 🚫 Erreurs courantes
+## 🚫 Common Errors
 
-| Problème | Solution |
+| Problem | Solution |
 |----------|----------|
 | N+1 queries | `select_related()` / `prefetch_related()` |
-| Rate limit API | Implémenter `RateLimiter` |
-| API calls échouent sans retry | Ajouter `@retry` avec backoff |
-| Tests incomplets | Viser 90%+ couverture |
-| Secrets en Git | Utiliser .env + .gitignore |
+| API rate limit | Implement `RateLimiter` |
+| API calls fail without retry | Add `@retry` with backoff |
+| Incomplete tests | Aim for 90%+ coverage |
+| Secrets in Git | Use .env + .gitignore |
 
-## 📚 Fichiers d'instructions
+## 📚 Instruction Files
 
-| Fichier | Usage |
+| File | Usage |
 |---------|-------|
-| `.instructions.md` | Principal - Instructions Claude/Copilot |
-| `copilot-instructions.md` | GitHub Copilot root |
-| `.github/copilot-instructions.md` | GitHub Copilot officiel |
-| `.prompt.md` | Templates de prompts |
-| `.agent.md` | Modes d'agent spécialisés |
-| `INSTRUCTIONS_GUIDE.md` | Guide comment utiliser |
+| `copilot-instructions.md` | GitHub Copilot root instructions |
+| `.claude/agents/*.md` | Specialized agent definitions (coordinator, coder, tester, reviewer, security, researcher, code-organization) |
+| `INSTRUCTIONS_GUIDE.md` | Guide on how to use them |
 
-## 💡 Pattern service exemple
+## 💡 Service pattern example
 
 ```python
 # positions/services/portfolio_analyzer.py
 class PortfolioAnalyzerService:
-    """Analyse centralisée des portfolios."""
+    """Centralized portfolio analysis."""
     
     def __init__(self, db_session=None, cache=None):
         self.db = db_session
         self.cache = cache
     
     def calculate_metrics(self, portfolio_id: int) -> dict:
-        """Calcule ROI, Sharpe, drawdown."""
-        # Logique métier ici
+        """Calculates ROI, Sharpe, drawdown."""
+        # Business logic here
         return {
             'roi': 0.15,
             'sharpe_ratio': 1.2,
@@ -133,7 +130,7 @@ class PortfolioAnalyzerService:
         }
 ```
 
-## 🧪 Pattern test exemple
+## 🧪 Test pattern example
 
 ```python
 # positions/tests/test_portfolio_analyzer.py
@@ -146,84 +143,81 @@ class TestPortfolioAnalyzer:
         return PortfolioAnalyzerService()
     
     def test_calculate_metrics(self, analyzer):
-        """Test calcul metrics."""
+        """Test metrics calculation."""
         result = analyzer.calculate_metrics(portfolio_id=1)
         assert 'roi' in result
         assert -1.0 <= result['roi'] <= 10.0
 ```
 
-## 🔌 Pattern client API
+## 🔌 API client pattern
 
 ```python
-# integrations/brokers/binance_client.py
-from rate_limit import RateLimiter
-from retry import retry
+# packages/connectors/<broker>_api/ — implement the BrokerConnector contract
+from connector import BrokerConnector
 
-class BinanceClient:
-    def __init__(self, api_key: str, api_secret: str):
-        self.rate_limiter = RateLimiter(1200, period=60)
-    
-    @retry(max_attempts=3, backoff=2)
-    def get_portfolio(self) -> dict:
-        """Récupère portfolio."""
-        self.rate_limiter.wait()
-        # Appel API
+class MyBrokerConnector(BrokerConnector):
+    async def login(self, credentials) -> LoginResult:
+        """Authenticates and returns the session or a challenge."""
+        ...
+
+    async def get_positions(self) -> list:
+        """Fetches open positions."""
+        ...
 ```
 
-## 🎯 Prompts utiles
+## 🎯 Useful prompts
 
-### Créer une feature
+### Create a feature
 ```markdown
 # Mode: code-strict + test-driven
 
-Je dois [DESCRIPTION].
+I need [DESCRIPTION].
 
-Demandes:
-1. Code complet avec type hints
-2. Tests avec 90%+ couverture
-3. Docstrings Google-style
+Requirements:
+1. Complete code with type hints
+2. Tests with 90%+ coverage
+3. Google-style docstrings
 ```
 
-### Intégrer une API
+### Integrate an API
 ```markdown
 # Mode: integration
 
-Je dois intégrer [API_NAME].
+I need to integrate [API_NAME].
 
 API: [URL]
 Rate limit: [LIMITS]
 Auth: [TYPE]
 
-Demandes:
+Requirements:
 - Client class
 - Rate limiting + retry
-- Tests mocks
-- Secrets en .env
+- Mock tests
+- Secrets in .env
 ```
 
-### Déboguer
+### Debug
 ```markdown
 # Mode: debug
 
-Erreur: [ERROR]
+Error: [ERROR]
 Stack trace: [TRACE]
-Contexte: [CONTEXT]
+Context: [CONTEXT]
 
-Demandes:
+Requirements:
 - Root cause
-- Fix proposée
-- Prévention
+- Proposed fix
+- Prevention
 ```
 
-## 📊 Phase 1 - Checklist
+## 📊 Progress Checklist
 
-- [x] Authentification
-- [ ] Modèles de données
-- [ ] Visualisation frontend
-- [ ] API REST
-- [ ] Intégration Binance
-- [ ] Analyses de base
-- [ ] Tests 90%+
+- [x] Authentication + first-launch setup wizard
+- [x] Data models (accounts, portfolios, positions, transactions, cash movements)
+- [x] Frontend visualization (lists, charts, sync progress)
+- [x] Broker connectors: Degiro, Bourse Direct, eToro
+- [ ] REST API
+- [ ] LLM-powered analyses
 
 ## 🔗 Resources
 
@@ -234,6 +228,4 @@ Demandes:
 
 ---
 
-**TIP**: Consultez `.prompt.md` pour des templates de prompts prêts à adapter!
-
-**Version**: 1.0 | **Date**: 2026-07-08
+**Version**: 1.1 | **Date**: 2026-12-19

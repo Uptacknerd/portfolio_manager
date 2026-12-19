@@ -2,7 +2,7 @@
 
 # Portfolio Manager - Copilot Instructions
 
-Portfolio Manager is an investment portfolio management application that integrates with multiple trading platforms (Binance, Kraken, Degiro, Bourse Direct) and uses LLM for advanced analysis.
+Portfolio Manager is an investment portfolio management application that integrates with multiple trading platforms (Degiro, Bourse Direct, eToro) via local connector packages, with LLM-powered analysis planned.
 
 ## Core Domain Knowledge
 
@@ -12,10 +12,12 @@ Portfolio Manager is an investment portfolio management application that integra
 - **Users**: Individual investors, traders, portfolio managers
 
 ### Tech Stack Context
-- **Backend**: Django + DRF (monolithic)
-- **Databases**: PostgreSQL (main data) + MongoDB (time-series prices)
-- **Frontend**: Django templates (no SPA initially)
-- **Deployment**: Docker + Docker Compose
+- **Backend**: Django 5.2 (monolithic, no DRF yet)
+- **Database**: SQLite (`db.sqlite3`)
+- **Frontend**: Django templates
+- **Broker integrations**: local packages under `packages/connectors/`
+  (degiro_api, boursedirect_api, etoro_api) and `packages/collectors/`
+  (investing_api)
 - **Python Version**: 3.11+
 
 ### Project Phase
@@ -69,26 +71,22 @@ All external broker/exchange integrations should:
 - Mock-friendly for testing
 
 ```python
-class BinanceClient:
-    def __init__(self, api_key: str, api_secret: str):
+class BrokerClient:
+    def __init__(self, credentials: BrokerCredentials):
         self.rate_limiter = RateLimiter(1200, period=60)
-    
+
     @retry(max_attempts=3, backoff=2)
-    def get_portfolio(self) -> dict:
+    async def get_positions(self) -> list[Position]:
         pass
 ```
 
 ## Database Notes
 
-### PostgreSQL (Main)
-- All transactional data: users, positions, orders, configurations
+### SQLite (current)
+- All transactional data: users, accounts, positions, transactions,
+  cash movements, sync jobs
 - Use Django ORM exclusively (no raw SQL except for complex queries)
 - Always add indexes for frequently queried fields
-
-### MongoDB (Time-series)
-- Price history, OHLCV data
-- Asset quotations (high-frequency updates)
-- Consider TTL indexes for automatic cleanup
 
 ### Query Optimization
 - Use `select_related()` and `prefetch_related()` to avoid N+1
@@ -98,10 +96,13 @@ class BinanceClient:
 ## External Integrations
 
 ### Supported Brokers/Exchanges
-- **Binance**: REST API, rate limit 1200 req/min
-- **Kraken**: REST API, consider websocket for live quotes
-- **Degiro**: Python wrapper available
-- **Bourse Direct**: API documentation needed
+- **Degiro**: async connector in `packages/connectors/degiro_api/`
+  (see its API.md for endpoints and cash movement classification)
+- **Bourse Direct**: async connector in `packages/connectors/boursedirect_api/`
+- **eToro**: async connector in `packages/connectors/etoro_api/`
+  (API key + user key authentication)
+- All connectors implement the `BrokerConnector` contract from
+  `packages/connectors/connector/`
 
 ### LLM Integrations Available
 - **OpenAI**: GPT-4, GPT-3.5 (cost monitoring required)
@@ -154,30 +155,27 @@ class BinanceClient:
 
 ## Environmental Requirements
 
-**Required .env keys:**
+**Environment variables (no .env file required; see README):**
 ```
-SECRET_KEY, DEBUG, ALLOWED_HOSTS
-DATABASE_URL, MONGODB_URL
-BINANCE_API_KEY, BINANCE_API_SECRET
-KRAKEN_API_KEY, KRAKEN_API_SECRET
-DEGIRO_USERNAME, DEGIRO_PASSWORD
-OPENAI_API_KEY, ANTHROPIC_API_KEY
-REDIS_URL
+BROKER_ENCRYPTION_KEY   # Fernet master key (or use the key file)
+DJANGO_SECRET_KEY       # Optional: independent Django signing key
+DJANGO_DEBUG            # "1" by default; set "0" in production
+DJANGO_ALLOWED_HOSTS    # Comma-separated hosts ("*" by default)
+PORTFOLIO_KEY_FILE      # Custom path for the encryption key file
 ```
+Broker credentials are stored encrypted in the database, not in env vars.
 
 ## Quick Reference
 
 **Running the app:**
 ```bash
-source venv/bin/activate
-python manage.py runserver
-# Visit http://localhost:8000/login/
-# Credentials: admin / admin
+./run.sh   # or: uv run python manage.py runserver
+# Visit http://localhost:8000/ — the /setup/ wizard runs on first launch
 ```
 
 **Testing:**
 ```bash
-pytest --cov=. --cov-report=html  # 90%+ target
+uv run python manage.py test
 ```
 
 **Database:**
@@ -195,7 +193,7 @@ isort .
 
 ---
 
-**Last updated**: 2026-07-08
+**Last updated**: 2026-12-19
 
 ## Git Conventions
 

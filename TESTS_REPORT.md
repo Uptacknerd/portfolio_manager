@@ -1,35 +1,39 @@
-# Rapport des tests
+# Test Report
 
-## Résultats
+## Results
 
-- 92 tests passent avec Django 5.2.20 et Python 3.14.
-- `manage.py check` ne signale aucun problème.
-- `makemigrations --check --dry-run` ne détecte aucun changement manquant.
-- La couverture n'a pas été mesurée.
+- 170 tests pass with Django 5.2.20 and Python 3.14.
+- `manage.py check` reports no issues.
+- `makemigrations --check --dry-run` detects no missing changes.
+- Coverage was not measured.
 
-## Couverture fonctionnelle
+## Functional coverage
 
-La suite couvre les vues d'authentification, les comptes de trading, les formulaires,
-les permissions, l'administration, les positions, les transactions, le chiffrement,
-les connecteurs de plateformes et la synchronisation Degiro.
+The suite covers the authentication views, the first-launch setup wizard,
+trading accounts, forms, permissions, administration, positions,
+transactions, encryption, the master key manager, platform connectors,
+Degiro and eToro integrations, broker login challenges (2FA, SMS, in-app,
+captcha) and synchronization.
 
-Les vues d'historique vérifient la séparation par propriétaire, l'affichage global,
-l'affichage par compte et la pagination. Les tests de synchronisation contrôlent la
-conversion des données broker, l'idempotence des transactions et la suppression des
-positions devenues absentes.
-Les parcours de synchronisation transactionnelle vérifient les modes complet et
-incrémental, leurs dates de départ, la déduplication et les erreurs broker.
-La liste Django Admin vérifie aussi la présence des commandes et leur déclenchement.
+The history views verify per-owner separation, the global view,
+the per-account view and pagination. The synchronization tests check the
+conversion of broker data, transaction idempotence and the removal of
+positions that have become absent.
+The transactional synchronization flows verify the full and
+incremental modes, their start dates, deduplication and broker errors.
+The single-page account management view verifies its actions (account
+update, credentials, connection test, portfolio discovery, sync).
+The Django Admin list also verifies the presence of the actions and their triggering.
 
-## Exécution
+## Running
 
-Avec l'environnement virtuel de l'application :
+With the application's virtual environment:
 
 ```bash
-python manage.py test
+uv run python manage.py test
 python manage.py check
 python manage.py makemigrations --check --dry-run
 ```
 
-La suite utilise le test runner Django et `unittest`. Le rapport de couverture n'a pas
-été recalculé dans cet environnement.
+The suite uses the Django test runner and `unittest`. The coverage report was not
+recomputed in this environment.
