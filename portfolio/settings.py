@@ -29,7 +29,7 @@ INSTALLED_APPS = [
     'django.contrib.messages',
     'django.contrib.staticfiles',
     'accounts',
-    'trading_accounts',
+    'trading_accounts.apps.TradingAccountsConfig',
 ]
 
 MIDDLEWARE = [

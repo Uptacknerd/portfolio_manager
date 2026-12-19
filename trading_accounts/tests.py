@@ -1123,6 +1123,35 @@ class BrokerServiceTests(TransactionTestCase):
         self.assertFalse(result.success)
         self.assertIn("Erreur Degiro", result.error_message)
 
+    @patch("trading_accounts.broker_service._build_client")
+    def test_sync_reports_network_errors_with_a_readable_message(self, build_client):
+        """A network failure must not surface as an empty error message.
+
+        httpx exceptions are not DegiroError; they used to escape to the
+        worker, which stored an empty/uninformative error message.
+        """
+        import httpx
+
+        self.account.session_token = json.dumps(
+            {"int_account": 123, "session_id": "sid"}
+        )
+        self.account.save()
+        client = MagicMock()
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=None)
+        client.set_session = MagicMock()
+        client.get_positions = AsyncMock(
+            side_effect=httpx.ReadTimeout("")
+        )
+        build_client.return_value = client
+
+        with patch("trading_accounts.broker_service.logger.exception"):
+            result = sync_positions(self.account)
+
+        self.assertFalse(result.success)
+        self.assertTrue(result.error_message and result.error_message.strip())
+        self.assertIn("réseau", result.error_message)
+
     def test_build_client_restores_device_and_user_tokens(self):
         self.account.session_token = json.dumps(
             {"device_id": "device", "user_tokens": ["one", "two"]}
@@ -1135,6 +1164,7 @@ class BrokerServiceTests(TransactionTestCase):
         client_class.assert_called_once_with(
             device_id="device",
             user_tokens=["one", "two"],
+            timeout=60.0,
         )
 
     def test_invalid_transaction_date_is_skipped(self):
@@ -1252,6 +1282,8 @@ class BrokerServiceTests(TransactionTestCase):
 
 
 class BrokerTransactionSyncTests(TransactionTestCase):
+    """Transactions are persisted in batches so SQLite never holds a long write lock."""
+
     def setUp(self):
         self.user = User.objects.create_user("tx-sync", password="password")
         self.account = TradingAccount.objects.create(
@@ -1378,6 +1410,37 @@ class BrokerTransactionSyncTests(TransactionTestCase):
         self.assertIn("ne prend pas encore en charge", result.error_message)
 
     @patch("trading_accounts.broker_service._build_client")
+    def test_sync_commits_transactions_in_batches(self, build_client):
+        """A full sync must not hold one long write transaction.
+
+        SQLite serializes writers: a single huge transaction blocks the
+        browser polling job status and surfaces "database is locked".
+        Persistence must commit in bounded batches instead.
+        """
+        transactions = [
+            self.make_transaction(7000 + index) for index in range(250)
+        ]
+        client = self.make_client(transactions)
+        build_client.return_value = client
+
+        with patch(
+            "trading_accounts.broker_service.transaction.atomic",
+            wraps=transaction.atomic,
+        ) as atomic_spy:
+            result = sync_transactions(self.account, full_sync=True)
+
+        self.assertTrue(result.success, result.error_message)
+        self.assertEqual(result.transactions_synced, 250)
+        # Count only the batches opened by the service, not Django internals.
+        batch_opens = [
+            call for call in atomic_spy.call_args_list
+            if not call.args and not call.kwargs
+        ]
+        # One atomic block per batch, not one for the whole ledger.
+        self.assertGreater(len(batch_opens), 1)
+        self.assertLessEqual(len(batch_opens), 10)
+
+    @patch("trading_accounts.broker_service._build_client")
     def test_sync_reports_broker_errors(self, build_client):
         client = self.make_client([])
         client.get_account_info = AsyncMock(side_effect=DegiroError("unavailable"))
@@ -1388,6 +1451,22 @@ class BrokerTransactionSyncTests(TransactionTestCase):
 
         self.assertFalse(result.success)
         self.assertIn("Erreur Degiro", result.error_message)
+
+    @patch("trading_accounts.broker_service._build_client")
+    def test_transaction_sync_reports_network_errors_with_a_readable_message(self, build_client):
+        """A network failure during transaction sync must not be silent."""
+        import httpx
+
+        client = self.make_client([])
+        client.get_account_info = AsyncMock(side_effect=httpx.ConnectError(""))
+        build_client.return_value = client
+
+        with patch("trading_accounts.broker_service.logger.exception"):
+            result = sync_transactions(self.account, full_sync=False)
+
+        self.assertFalse(result.success)
+        self.assertTrue(result.error_message and result.error_message.strip())
+        self.assertIn("réseau", result.error_message)
 
 
 class BrokerCashMovementSyncTests(TransactionTestCase):
@@ -2317,6 +2396,27 @@ class SyncJobWorkerTests(TransactionTestCase):
         self.assertEqual(job.status, TradingAccountSyncJob.Status.SUCCEEDED)
         self.assertEqual(job.stage, TradingAccountSyncJob.Stage.DONE)
 
+    @patch("trading_accounts.sync_jobs.sync_positions")
+    def test_worker_records_a_message_for_empty_exception_text(self, sync):
+        """A failure whose str() is empty must still explain itself in the UI.
+
+        Some network exceptions stringify to an empty string; the job used to
+        end up FAILED with no error message at all.
+        """
+        sync.side_effect = RuntimeError("")
+        job = TradingAccountSyncJob.objects.create(
+            account=self.account,
+            kind=TradingAccountSyncJob.Kind.POSITIONS,
+        )
+
+        with patch("trading_accounts.sync_jobs.logger.exception"):
+            _run_sync_job(job.pk)
+
+        job.refresh_from_db()
+        self.assertEqual(job.status, TradingAccountSyncJob.Status.FAILED)
+        self.assertTrue(job.error_message.strip())
+        self.assertIn("RuntimeError", job.error_message)
+
 
 class BrokerLoginServiceTests(TestCase):
     def setUp(self):
@@ -2515,10 +2615,20 @@ class EtoroIntegrationTests(TransactionTestCase):
         client = self.make_client()
         build_client.return_value = client
 
-        result = sync_transactions(self.account, full_sync=True)
+        events = []
+        result = sync_transactions(
+            self.account,
+            full_sync=True,
+            progress_callback=lambda stage, percent, processed, total: events.append(
+                (stage, percent)
+            ),
+        )
 
         self.assertTrue(result.success)
         self.assertEqual(result.transactions_synced, 1)
+        # The worker's progress reporter expects (stage, percent, processed,
+        # total); the eToro path must not call it with a different signature.
+        self.assertIn(("transactions", 100), events)
         tx = TradingTransaction.objects.get(portfolio=self.portfolio)
         self.assertEqual(tx.broker_transaction_id, "tx-1")
         self.assertEqual(tx.side, TradingTransaction.Side.BUY)
