@@ -16,9 +16,15 @@ from trading_accounts.key_manager import get_django_secret_key
 SECRET_KEY = get_django_secret_key()
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+# Defaults keep the local development experience; set DJANGO_DEBUG=0 and
+# DJANGO_ALLOWED_HOSTS for deployments (see README "Déploiement sécurisé").
+DEBUG = os.environ.get("DJANGO_DEBUG", "1") == "1"
 
-ALLOWED_HOSTS = ['*']
+ALLOWED_HOSTS = [
+    host.strip()
+    for host in os.environ.get("DJANGO_ALLOWED_HOSTS", "*").split(",")
+    if host.strip()
+]
 
 # Application definition
 INSTALLED_APPS = [

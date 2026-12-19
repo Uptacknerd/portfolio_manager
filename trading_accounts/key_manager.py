@@ -39,8 +39,12 @@ _KEY_FILE_NAME: Final[str] = "secret.key"
 _APP_DIR_NAME: Final[str] = "portfolio-manager"
 
 
-class KeyFileError(RuntimeError):
-    """Raised when the master key file cannot be created or read."""
+class KeyFileError(ValueError):
+    """Raised when the master key cannot be created, read, or is invalid.
+
+    Subclasses ``ValueError`` so existing callers that guard decryption and
+    re-encryption loops with ``except ValueError`` keep working.
+    """
 
 
 def get_key_file_path() -> Path:
@@ -79,6 +83,22 @@ def _restrict_permissions(path: Path) -> None:
         pass
 
 
+def _restrict_directory(path: Path) -> None:
+    """Make the key directory accessible only by its owner (POSIX).
+
+    Best effort: a pre-existing shared directory may refuse the chmod, in
+    which case we only warn (the key file itself is still 0600).
+    """
+    try:
+        path.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)  # 0700
+    except OSError:
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "Could not restrict permissions on key directory %s", path
+        )
+
+
 def load_or_create_key_file() -> bytes:
     """Load the master key, creating the key file on first launch.
 
@@ -113,6 +133,7 @@ def load_or_create_key_file() -> bytes:
     key = secrets.token_bytes(32)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
+        _restrict_directory(path.parent)
         # Create with restrictive permissions from the start to avoid a window
         # where the file is world-readable.
         fd = os.open(
@@ -140,9 +161,14 @@ def get_master_key() -> bytes:
     """
     env_key = os.environ.get("BROKER_ENCRYPTION_KEY")
     if env_key:
-        key = base64.urlsafe_b64decode(env_key.encode())
+        try:
+            key = base64.urlsafe_b64decode(env_key.encode())
+        except Exception as exc:  # noqa: BLE001 - any decode failure is invalid
+            raise KeyFileError(
+                "BROKER_ENCRYPTION_KEY must be a valid base64-encoded string"
+            ) from exc
         if len(key) != 32:
-            raise ValueError(
+            raise KeyFileError(
                 "BROKER_ENCRYPTION_KEY must be 32 bytes (base64-encoded)"
             )
         return key

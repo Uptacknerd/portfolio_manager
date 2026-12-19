@@ -842,6 +842,14 @@ class EncryptionTests(TestCase):
         with self.assertRaises(ValueError):
             decrypt_from_keyring("")
 
+    def test_ciphertext_from_other_key_is_rejected_without_fallback(self):
+        # No legacy fallback: data encrypted with a different key (e.g. the
+        # historical dev SECRET_KEY) must not be decryptable.
+        other = Fernet(base64.urlsafe_b64encode(b"y" * 32))
+        foreign = other.encrypt(b"foreign-secret").decode()
+        with self.assertRaises(InvalidToken):
+            decrypt_value(foreign)
+
 
 class KeyManagerTests(TestCase):
     def setUp(self):
@@ -869,6 +877,17 @@ class KeyManagerTests(TestCase):
         if os.name != "nt":
             mode = self.key_path.stat().st_mode
             self.assertEqual(mode & 0o777, 0o600)
+
+    def test_key_directory_is_restricted_to_owner(self):
+        load_or_create_key_file()
+        if os.name != "nt":
+            mode = self.key_path.parent.stat().st_mode
+            self.assertEqual(mode & 0o777, 0o700)
+
+    def test_invalid_environment_key_raises_clean_error(self):
+        with patch.dict("os.environ", {"BROKER_ENCRYPTION_KEY": "not-base64!!"}):
+            with self.assertRaises(KeyFileError):
+                get_master_key()
 
     def test_key_file_is_reused_on_subsequent_launches(self):
         first = load_or_create_key_file()
