@@ -1,207 +1,207 @@
-# Gestion des Comptes de Trading
+# Trading Account Management
 
-## 📋 Vue d'ensemble
+## 📋 Overview
 
-L'application de gestion des comptes de trading permet aux utilisateurs de configurer leurs comptes chez différents courtiers (Degiro, eToro, Bourse Direct, etc.), de synchroniser leurs positions, transactions et mouvements de caisse, et de consulter leurs données localement.
-
-**URL**: `/trading-accounts/`
-
-## 🎯 Fonctionnalités
-
-### 1. **Visualiser les comptes** (READ)
-- Liste de tous les comptes de l'utilisateur
-- Affiche: Nom, Plateforme, Statut (Actif/Inactif), Date de création
-- Tableau responsive avec actions
+The trading account management application lets users configure their accounts with various brokers (Degiro, eToro, Bourse Direct, etc.), synchronize their positions, transactions and cash movements, and view their data locally.
 
 **URL**: `/trading-accounts/`
 
-### 2. **Créer un nouveau compte** (CREATE)
-- Formulaire simple avec 3 champs:
-  - **Nom du compte**: Texte libre (ex: "Mon Degiro", "Trading Pro")
-  - **Plateforme**: Sélection parmi les plateformes disponibles
-  - **Statut**: Case à cocher "Compte actif"
-- Validation: Impossible d'avoir deux comptes avec le même nom sur la même plateforme
+## 🎯 Features
+
+### 1. **View accounts** (READ)
+- List of all the user's accounts
+- Displays: Name, Platform, Status (Active/Inactive), Creation date
+- Responsive table with actions
+
+**URL**: `/trading-accounts/`
+
+### 2. **Create a new account** (CREATE)
+- Simple form with 3 fields:
+  - **Account name**: Free text (e.g. "My Degiro", "Trading Pro")
+  - **Platform**: Selection among the available platforms
+  - **Status**: "Account active" checkbox
+- Validation: Two accounts with the same name on the same platform are not allowed
 
 **URL**: `/trading-accounts/create/`
 
-### 3. **Modifier un compte** (UPDATE)
-- Permet de changer:
-  - Nom du compte
-  - Plateforme
-  - Statut (Actif/Inactif)
-- Validation complète
+### 3. **Edit an account** (UPDATE)
+- Allows changing:
+  - Account name
+  - Platform
+  - Status (Active/Inactive)
+- Full validation
 
 **URL**: `/trading-accounts/<id>/edit/`
 
-### 4. **Supprimer un compte** (DELETE)
-- Page de confirmation avec avertissement
-- Affiche les détails du compte avant suppression
-- Action irréversible
+### 4. **Delete an account** (DELETE)
+- Confirmation page with a warning
+- Shows the account details before deletion
+- Irreversible action
 
 **URL**: `/trading-accounts/<id>/delete/`
 
-### 5. **Identifiants broker et session**
-- Identifiant, mot de passe et jeton de session chiffrés (Fernet) en base
-- Page de credentials: `/trading-accounts/<id>/broker-credentials/`
-- Page de login broker (2FA TOTP, SMS, in-app, captcha): `/trading-accounts/<id>/broker-login/`
-- La session est réutilisée tant qu'elle est valide ; reconnexion automatique si rejetée
+### 5. **Broker credentials and session**
+- Username, password and session token encrypted (Fernet) in the database
+- Credentials page: `/trading-accounts/<id>/broker-credentials/`
+- Broker login page (2FA TOTP, SMS, in-app, captcha): `/trading-accounts/<id>/broker-login/`
+- The session is reused as long as it is valid; automatic re-login if rejected
 
-### 6. **Découverte des portefeuilles**
-- Degiro: un compte broker peut contenir plusieurs portefeuilles ; la découverte
-  (`/trading-accounts/<id>/discover-portfolios/`) les récupère et crée un
-  `TradingPortfolio` par portefeuille broker.
-- eToro: authentification par clés API (API key + user key).
+### 6. **Portfolio discovery**
+- Degiro: a broker account can contain several portfolios; discovery
+  (`/trading-accounts/<id>/discover-portfolios/`) fetches them and creates a
+  `TradingPortfolio` for each broker portfolio.
+- eToro: authentication via API keys (API key + user key).
 
-### 7. **Synchronisation**
-Trois types de tâches, exécutées en arrière-plan (worker in-process) avec une
-page de progression dédiée :
+### 7. **Synchronization**
+Three types of tasks, run in the background (in-process worker) with a
+dedicated progress page:
 
-| Tâche | URL | Effet |
+| Task | URL | Effect |
 |---|---|---|
-| Positions | `/trading-accounts/<id>/broker-sync/` | Positions + soldes de cash + référentiel d'instruments, puis transactions incrémentales bornées à la date du snapshot |
-| Transactions incrémentales | `/trading-accounts/<id>/transactions-sync/incremental/` | Transactions et mouvements de cash depuis le dernier mouvement connu (depuis l'époque si la base est vide) |
-| Transactions complètes | `/trading-accounts/<id>/transactions-sync/full/` | Tout l'historique depuis 1970 |
+| Positions | `/trading-accounts/<id>/broker-sync/` | Positions + cash balances + instrument reference, then incremental transactions bounded by the snapshot date |
+| Incremental transactions | `/trading-accounts/<id>/transactions-sync/incremental/` | Transactions and cash movements since the last known movement (since the epoch if the database is empty) |
+| Full transactions | `/trading-accounts/<id>/transactions-sync/full/` | Entire history since 1970 |
 
-**Page de progression** (`/sync-jobs/<id>/`): spinner, barre de progression et
-checklist des étapes (Connexion → Positions → Téléchargement → Transactions →
-Mouvements de cash → Instruments → Terminé). L'étape courante est pollée toutes
-les 1,2 s via `/sync-jobs/<id>/status/` (JSON), de sorte que l'utilisateur voit
-la synchro avancer même quand une étape est lente.
+**Progress page** (`/sync-jobs/<id>/`): spinner, progress bar and
+checklist of steps (Login → Positions → Download → Transactions →
+Cash movements → Instruments → Done). The current step is polled every
+1.2 s via `/sync-jobs/<id>/status/` (JSON), so the user sees the sync
+advance even when a step is slow.
 
-### 8. **Transactions et mouvements de caisse**
-- **Transactions de trading** (`TradingTransaction`): achats, ventes, dividendes,
-  cash-in/out, avec devise, frais et taux de change.
-- **Mouvements de caisse** (`CashMovementRecord`): grand livre Degiro
-  (`accountoverview`). Les mouvements ne portent pas de type numérique : leur
-  catégorie (dividende, impôt sur dividende, cash-in, cash-out, frais, intérêts,
-  change) est déduite du **libellé multilingue** par le connecteur
-  (`degiro_api.cash_classification`). Les montants sont convertis dans la devise
-  de base du compte via les taux FX Degiro. Les sweeps internes ne sont pas
-  stockés. Upsert idempotent sur l'identifiant broker.
-- **Référentiel d'instruments** (`BrokerInstrument`): table globale associant
-  l'identifiant d'instrument du broker (cloisonné par plateforme) au nom,
-  ticker, ISIN, devise, et place de marché (nom, code MIC, pays) résolue via le
-  dictionnaire d'échanges Degiro. Alimenté par la synchro des positions **et**
-  des transactions.
-- Les pages de transactions affichent le **nom de l'instrument** (avec repli sur
-  l'identifiant broker) et la place de marché.
+### 8. **Transactions and cash movements**
+- **Trading transactions** (`TradingTransaction`): buys, sells, dividends,
+  cash-in/out, with currency, fees and exchange rates.
+- **Cash movements** (`CashMovementRecord`): Degiro ledger
+  (`accountoverview`). Movements carry no numeric type: their
+  category (dividend, dividend tax, cash-in, cash-out, fee, interest,
+  FX) is inferred from the **multilingual description** by the connector
+  (`degiro_api.cash_classification`). Amounts are converted into the account's
+  base currency using Degiro FX rates. Internal sweeps are not
+  stored. Idempotent upsert on the broker identifier.
+- **Instrument reference** (`BrokerInstrument`): global table mapping
+  the broker's instrument identifier (scoped per platform) to the name,
+  ticker, ISIN, currency, and market (name, MIC code, country) resolved via the
+  Degiro exchange dictionary. Fed by both position **and** transaction
+  syncs.
+- The transaction pages display the **instrument name** (with fallback to
+  the broker identifier) and the market.
 
-## 🔧 Architecture Technique
+## 🔧 Technical Architecture
 
-### Modèles Django
+### Django Models
 
 #### `TradingAccount`
 ```python
 class TradingAccount(models.Model):
-    user = ForeignKey(User)                  # Propriétaire du compte
-    name = CharField(max_length=100)         # Nom du compte
-    platform = CharField(choices=...)        # Plateforme (setup_platforms)
+    user = ForeignKey(User)                  # Account owner
+    name = CharField(max_length=100)         # Account name
+    platform = CharField(choices=...)        # Platform (setup_platforms)
     is_active = BooleanField(default=True)
-    # Credentials et session chiffrés (Fernet)
+    # Credentials and session encrypted (Fernet)
     _broker_username, _broker_password, _session_token
     session_expires_at = DateTimeField(null=True)
     last_sync_at = DateTimeField(null=True)
-    cash_balances = JSONField(default=dict)  # Soldes par devise
+    cash_balances = JSONField(default=dict)  # Balances per currency
     portfolio_snapshot_at = DateTimeField(null=True)
 ```
 
 #### `TradingPortfolio`
-Portefeuille broker détenu dans un compte (Degiro : plusieurs par compte).
-Unicité sur `(account, broker_portfolio_id)`.
+Broker portfolio held within an account (Degiro: several per account).
+Unique on `(account, broker_portfolio_id)`.
 
 #### `Position`
-Position détenue, synchronisée depuis le broker. Upsert sur
+Held position, synchronized from the broker. Upsert on
 `broker_position_id`.
 
 #### `TradingTransaction`
-Transaction de trading (BUY/SELL/DIVIDEND/CASHIN/CASHOUT/OTHER), upsert sur
+Trading transaction (BUY/SELL/DIVIDEND/CASHIN/CASHOUT/OTHER), upsert on
 `broker_transaction_id`.
 
 #### `CashMovementRecord`
-Mouvement de caisse normalisé (DIVIDEND, DIVIDEND_TAX, CASHIN, CASHOUT, FEE,
-INTEREST, FX, UNKNOWN). Upsert sur `(portfolio, broker_movement_id)`.
-Conserve le montant signé dans la devise d'origine **et** converti dans la
-devise de base (`amount_in_base`, null si taux indisponible).
+Normalized cash movement (DIVIDEND, DIVIDEND_TAX, CASHIN, CASHOUT, FEE,
+INTEREST, FX, UNKNOWN). Upsert on `(portfolio, broker_movement_id)`.
+Keeps the signed amount in the original currency **and** converted into the
+base currency (`amount_in_base`, null if the rate is unavailable).
 
 #### `BrokerInstrument`
-Référence globale d'instrument, cloisonnée par broker :
-unicité sur `(platform, broker_instrument_id)`. Champs : `name`, `ticker`,
+Global instrument reference, scoped per broker:
+unique on `(platform, broker_instrument_id)`. Fields: `name`, `ticker`,
 `isin`, `currency`, `market_name`, `market_mic`, `market_country`.
 
 #### `TradingAccountSyncJob`
-Tâche de synchronisation en arrière-plan :
-- `kind` : positions / transactions complètes / transactions incrémentales
-- `status` : en attente, en cours, authentification requise, terminée, échec
-- `stage` : étape courante affichée dans la checklist de progression
-- `progress_percent`, `progress_message`, compteurs, défi d'authentification
-  (état chiffré)
+Background synchronization task:
+- `kind`: positions / full transactions / incremental transactions
+- `status`: pending, running, authentication required, completed, failed
+- `stage`: current step shown in the progress checklist
+- `progress_percent`, `progress_message`, counters, authentication challenge
+  (encrypted state)
 
-### Vues (Class-Based Views)
+### Views (Class-Based Views)
 
-- **CRUD comptes** : `TradingAccountListView`, `CreateView`, `DeleteView`
-- **Gestion broker** : `BrokerAccountManageView` (page unique : informations,
-  identifiants, test de connexion, découverte des portefeuilles, synchro)
-- **Synchro** : `BrokerTransactionSyncView`,
+- **Account CRUD**: `TradingAccountListView`, `CreateView`, `DeleteView`
+- **Broker management**: `BrokerAccountManageView` (single page: information,
+  credentials, connection test, portfolio discovery, sync)
+- **Sync**: `BrokerTransactionSyncView`,
   `FullBrokerTransactionSyncView`, `SyncJobProgressView`, `SyncJobStatusView`
-- **Consultation** : `AllPositionsView`, `AllTransactionsView`,
+- **Browsing**: `AllPositionsView`, `AllTransactionsView`,
   `PortfolioTransactionsView`, `CurrencyChartsView`
 
-Toutes les vues héritent de `LoginRequiredMixin` pour sécuriser l'accès.
+All views inherit from `LoginRequiredMixin` to secure access.
 
-### Worker de synchronisation
+### Synchronization worker
 
-`sync_jobs.py` exécute les tâches dans un `ThreadPoolExecutor` (2 workers).
-Chaque transition d'étape est persistée sur le job, ce qui alimente la page de
-progression. La couche service (`broker_service.py`) signale la progression des
-étapes de persistance via un callback (`download`, `transactions`,
+`sync_jobs.py` runs tasks in a `ThreadPoolExecutor` (2 workers).
+Each step transition is persisted on the job, which feeds the progress
+page. The service layer (`broker_service.py`) reports progress of the
+persistence steps via a callback (`download`, `transactions`,
 `cash_movements`, `instruments`).
 
-### Admin Django
+### Django Admin
 
-Les comptes et plateformes sont gérés dans l'admin Django:
+Accounts and platforms are managed in the Django admin:
 
 - **URL**: `/admin/trading_accounts/`
-- Super-utilisateurs peuvent voir tous les comptes
-- Utilisateurs normaux ne voient que leurs comptes
-- Interface personnalisée avec filtres et recherche
+- Superusers can see all accounts
+- Regular users only see their own accounts
+- Custom interface with filters and search
 
-## 🚀 Utilisation
+## 🚀 Usage
 
-### Pour synchroniser un compte Degiro
+### To synchronize a Degiro account
 
-1. Renseignez les identifiants broker (page credentials)
-2. Connectez-vous au broker (2FA si demandée)
-3. Lancez la découverte des portefeuilles
-4. Lancez **Positions** (remplit positions, cash et noms d'instruments détenus)
-5. Lancez **Transactions complètes** si des identifiants d'instruments
-   historiques manquent encore dans la table de référence
+1. Enter the broker credentials (credentials page)
+2. Log in to the broker (2FA if requested)
+3. Run portfolio discovery
+4. Run **Positions** (fills in positions, cash and names of held instruments)
+5. Run **Full transactions** if historical instrument identifiers
+   are still missing from the reference table
 
-### Pour consulter les transactions
+### To browse transactions
 
-- Toutes les transactions : `/transactions/`
-- Transactions d'un portefeuille : `/portfolios/<id>/transactions/`
-- Le filtre accepte le nom de l'instrument ou son identifiant broker
+- All transactions: `/transactions/`
+- Transactions of a portfolio: `/portfolios/<id>/transactions/`
+- The filter accepts the instrument name or its broker identifier
 
-## 🔐 Sécurité
+## 🔐 Security
 
-- ✅ Authentification obligatoire (`LoginRequiredMixin`)
-- ✅ Isolation par utilisateur (chaque utilisateur ne voit que ses comptes)
-- ✅ Credentials broker chiffrés (Fernet, clé maîtresse : `BROKER_ENCRYPTION_KEY` ou fichier de clé créé au premier lancement — voir README « Clé maîtresse de chiffrement »)
-- ✅ Enveloppe Fernet sur les données déposées dans le trousseau OS (keyring)
-- ✅ `SECRET_KEY` Django dérivé du fichier de clé maîtresse (PBKDF2)
-- ✅ État du défi d'authentification chiffré sur le job de synchro
-- ✅ CSRF protection sur tous les formulaires (`{% csrf_token %}`)
-- ✅ Validation des données côté serveur
-- ✅ Suppression irréversible avec confirmation
-- ✅ Admin panel filtré par utilisateur (non-superusers)
+- ✅ Authentication required (`LoginRequiredMixin`)
+- ✅ Per-user isolation (each user only sees their own accounts)
+- ✅ Broker credentials encrypted (Fernet, master key: `BROKER_ENCRYPTION_KEY` or key file created on first launch — see README "Encryption master key")
+- ✅ Fernet envelope on data stored in the OS keyring (keyring)
+- ✅ Django `SECRET_KEY` derived from the master key file (PBKDF2)
+- ✅ Authentication challenge state encrypted on the sync job
+- ✅ CSRF protection on all forms (`{% csrf_token %}`)
+- ✅ Server-side data validation
+- ✅ Irreversible deletion with confirmation
+- ✅ Admin panel filtered per user (non-superusers)
 
 ## 🧪 Tests
 
 ```bash
-# Application Django (modèles, vues, services, worker)
+# Django application (models, views, services, worker)
 uv run python manage.py test trading_accounts
 
-# Connecteur Degiro (client API, classification des mouvements de caisse)
+# Degiro connector (API client, cash movement classification)
 uv run --with pytest --with pytest-asyncio python -m pytest \
   packages/connectors/degiro_api/tests/ -q
 ```
@@ -210,31 +210,31 @@ uv run --with pytest --with pytest-asyncio python -m pytest \
 
 | Route | Description |
 |-------|-------------|
-| `/trading-accounts/` | Liste des comptes |
-| `/trading-accounts/create/` | Créer un compte |
-| `/trading-accounts/<id>/edit/` | Modifier un compte |
-| `/trading-accounts/<id>/delete/` | Supprimer un compte |
-| `/trading-accounts/<id>/broker-credentials/` | Identifiants broker |
-| `/trading-accounts/<id>/broker-login/` | Connexion broker (2FA/captcha) |
-| `/trading-accounts/<id>/discover-portfolios/` | Découverte des portefeuilles |
-| `/trading-accounts/<id>/broker-sync/` | Synchro des positions |
-| `/trading-accounts/<id>/transactions-sync/incremental/` | Synchro incrémentale |
-| `/trading-accounts/<id>/transactions-sync/full/` | Synchro complète |
-| `/sync-jobs/<id>/` | Page de progression d'une synchro |
-| `/sync-jobs/<id>/status/` | Statut JSON (polling) |
-| `/positions/` | Liste des positions |
-| `/transactions/` | Liste des transactions |
-| `/portfolios/<id>/transactions/` | Transactions d'un portefeuille |
-| `/charts/` | Graphiques d'évolution des devises |
+| `/trading-accounts/` | Account list |
+| `/trading-accounts/create/` | Create an account |
+| `/trading-accounts/<id>/edit/` | Edit an account |
+| `/trading-accounts/<id>/delete/` | Delete an account |
+| `/trading-accounts/<id>/broker-credentials/` | Broker credentials |
+| `/trading-accounts/<id>/broker-login/` | Broker login (2FA/captcha) |
+| `/trading-accounts/<id>/discover-portfolios/` | Portfolio discovery |
+| `/trading-accounts/<id>/broker-sync/` | Position sync |
+| `/trading-accounts/<id>/transactions-sync/incremental/` | Incremental sync |
+| `/trading-accounts/<id>/transactions-sync/full/` | Full sync |
+| `/sync-jobs/<id>/` | Sync progress page |
+| `/sync-jobs/<id>/status/` | JSON status (polling) |
+| `/positions/` | Position list |
+| `/transactions/` | Transaction list |
+| `/portfolios/<id>/transactions/` | Portfolio transactions |
+| `/charts/` | Currency trend charts |
 
-## 📚 Documentation associée
+## 📚 Related documentation
 
-- [README.md](README.md) — installation et démarrage
-- [packages/connectors/degiro_api/README.md](packages/connectors/degiro_api/README.md) — connecteur Degiro
-- [packages/connectors/degiro_api/API.md](packages/connectors/degiro_api/API.md) — référence des endpoints Degiro
-  (dont la classification multilingue des mouvements de caisse et le
-  dictionnaire d'échanges)
+- [README.md](README.md) — installation and getting started
+- [packages/connectors/degiro_api/README.md](packages/connectors/degiro_api/README.md) — Degiro connector
+- [packages/connectors/degiro_api/API.md](packages/connectors/degiro_api/API.md) — Degiro endpoints reference
+  (including multilingual classification of cash movements and the
+  exchange dictionary)
 
 ---
 
-**Créé**: 2026-07-08 · **Mis à jour**: 2026-12-19
+**Created**: 2026-07-08 · **Updated**: 2026-12-19
