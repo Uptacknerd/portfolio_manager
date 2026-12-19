@@ -2,14 +2,10 @@ from django.urls import path
 from .views import (
     TradingAccountListView,
     TradingAccountCreateView,
-    TradingAccountUpdateView,
     TradingAccountDeleteView,
-    BrokerCredentialsView,
-    BrokerLoginView,
-    PortfolioDiscoveryView,
+    BrokerAccountManageView,
     SyncJobProgressView,
     SyncJobStatusView,
-    BrokerSyncView,
     BrokerTransactionSyncView,
     FullBrokerTransactionSyncView,
     AllTransactionsView,
@@ -50,29 +46,14 @@ urlpatterns = [
         name='account_create'
     ),
     path(
-        'trading-accounts/<int:pk>/edit/',
-        TradingAccountUpdateView.as_view(),
-        name='account_update'
+        'trading-accounts/<int:pk>/manage/',
+        BrokerAccountManageView.as_view(),
+        name='account_manage'
     ),
     path(
         'trading-accounts/<int:pk>/delete/',
         TradingAccountDeleteView.as_view(),
         name='account_delete'
-    ),
-    path(
-        'trading-accounts/<int:pk>/broker-credentials/',
-        BrokerCredentialsView.as_view(),
-        name='broker_credentials'
-    ),
-    path(
-        'trading-accounts/<int:pk>/broker-login/',
-        BrokerLoginView.as_view(),
-        name='broker_login'
-    ),
-    path(
-        'trading-accounts/<int:pk>/discover-portfolios/',
-        PortfolioDiscoveryView.as_view(),
-        name='discover_portfolios',
     ),
     path(
         'sync-jobs/<int:pk>/',
@@ -83,11 +64,6 @@ urlpatterns = [
         'sync-jobs/<int:pk>/status/',
         SyncJobStatusView.as_view(),
         name='sync_job_status',
-    ),
-    path(
-        'trading-accounts/<int:pk>/broker-sync/',
-        BrokerSyncView.as_view(),
-        name='broker_sync'
     ),
     path(
         'trading-accounts/<int:pk>/transactions-sync/incremental/',

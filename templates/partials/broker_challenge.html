@@ -1,0 +1,66 @@
+{# Champs de défi d'authentification broker (2FA / captcha).
+   Contexte attendu : challenge (LoginResult), challenge_action (str), account.
+   À inclure dans un <form method="post"> avec un champ caché `action`. #}
+{% if challenge %}
+    {% if challenge.requires_2fa and 'totp' in challenge.two_factor_methods %}
+        <div class="form-group">
+            <label for="id_totp_code">Code TOTP</label>
+            <input type="text"
+                   name="totp_code"
+                   id="id_totp_code"
+                   class="form-control"
+                   placeholder="Code à 6 chiffres"
+                   maxlength="6"
+                   required
+                   autofocus>
+            <small class="help-text">
+                Saisissez le code à 6 chiffres de votre application d'authentification.
+            </small>
+        </div>
+    {% endif %}
+    {% if challenge.requires_2fa and 'sms' in challenge.two_factor_methods %}
+        <div class="form-group">
+            <label for="id_sms_code">Code reçu par SMS</label>
+            <input type="text" name="sms_code" id="id_sms_code" class="form-control"
+                   inputmode="numeric" autocomplete="one-time-code" required autofocus>
+        </div>
+    {% endif %}
+    {% if challenge.requires_2fa and 'email' in challenge.two_factor_methods %}
+        <div class="form-group">
+            <label for="id_email_code">Code reçu par e-mail</label>
+            <input type="text" name="email_code" id="id_email_code" class="form-control"
+                   autocomplete="one-time-code" required autofocus>
+        </div>
+    {% endif %}
+    {% if challenge.requires_2fa and 'in_app' in challenge.two_factor_methods %}
+        <p>Une demande de validation a été envoyée dans l'application du broker.</p>
+        <input type="hidden" name="in_app_approved" value="1">
+    {% endif %}
+
+    {% if challenge.requires_captcha %}
+        {% if challenge.captcha_site_key %}
+            <div class="form-group">
+                <label>Vérification demandée par {{ account.platform_name }}</label>
+                <div class="g-recaptcha" data-sitekey="{{ challenge.captcha_site_key }}" data-callback="captchaSolved"></div>
+                <input type="hidden" name="captcha_solution" id="id_captcha_solution">
+            </div>
+            <script src="https://www.google.com/recaptcha/api.js" async defer></script>
+            <script>
+                function captchaSolved(token) {
+                    document.getElementById('id_captcha_solution').value = token;
+                }
+            </script>
+        {% elif challenge.captcha_image_data %}
+            <div class="form-group">
+                <label for="id_captcha_solution">Recopiez le CAPTCHA demandé par {{ account.platform_name }}</label>
+                <img src="{{ challenge.captcha_image_data }}" alt="CAPTCHA du broker">
+                <input type="text" name="captcha_solution" id="id_captcha_solution" class="form-control" required autofocus>
+            </div>
+        {% else %}
+            <div class="alert alert-error">
+                Le broker exige un CAPTCHA, mais n'a pas fourni de clé permettant de l'afficher ici.
+                Ouvrez la page du broker dans un autre onglet, résolvez le challenge, puis relancez l'action.
+            </div>
+        {% endif %}
+    {% endif %}
+{% endif %}

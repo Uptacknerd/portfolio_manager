@@ -176,7 +176,7 @@ portfolio manager - monorepo/
 │   ├── urls.py
 │   ├── templates/trading_accounts/
 │   │   ├── account_list.html / account_form.html / account_confirm_delete.html
-│   │   ├── broker_login.html / broker_credentials.html
+│   │   ├── account_manage.html   # Page unique de gestion d'un compte broker
 │   │   ├── position_list.html
 │   │   ├── transaction_list.html   # Transactions avec noms d'instruments
 │   │   ├── currency_charts.html
