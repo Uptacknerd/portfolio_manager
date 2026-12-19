@@ -138,9 +138,10 @@ Tâche de synchronisation en arrière-plan :
 
 ### Vues (Class-Based Views)
 
-- **CRUD comptes** : `TradingAccountListView`, `CreateView`, `UpdateView`, `DeleteView`
-- **Broker** : `BrokerCredentialsView`, `BrokerLoginView`, `PortfolioDiscoveryView`
-- **Synchro** : `BrokerSyncView`, `BrokerTransactionSyncView`,
+- **CRUD comptes** : `TradingAccountListView`, `CreateView`, `DeleteView`
+- **Gestion broker** : `BrokerAccountManageView` (page unique : informations,
+  identifiants, test de connexion, découverte des portefeuilles, synchro)
+- **Synchro** : `BrokerTransactionSyncView`,
   `FullBrokerTransactionSyncView`, `SyncJobProgressView`, `SyncJobStatusView`
 - **Consultation** : `AllPositionsView`, `AllTransactionsView`,
   `PortfolioTransactionsView`, `CurrencyChartsView`

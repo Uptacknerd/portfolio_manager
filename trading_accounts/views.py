@@ -9,7 +9,7 @@ from django.contrib.auth.decorators import login_required
 from django.shortcuts import render, redirect, get_object_or_404
 from django.views.generic import ListView, CreateView, UpdateView, DeleteView, View
 from django.contrib.auth.mixins import LoginRequiredMixin
-from django.urls import reverse_lazy
+from django.urls import reverse, reverse_lazy
 from django.contrib import messages
 from django.core.exceptions import ValidationError
 from django.http import HttpRequest, HttpResponseBase, JsonResponse
@@ -24,7 +24,7 @@ from .models import (
 )
 from .encryption import decrypt_value, encrypt_value
 from .broker_service import (
-    LoginResult, login_to_broker, sync_positions, sync_transactions,
+    LoginResult, login_to_broker,
     discover_boursedirect_portfolios, store_boursedirect_portfolios,
     discover_degiro_portfolios, store_degiro_portfolios,
     discover_etoro_portfolios, store_etoro_portfolios,
@@ -59,43 +59,62 @@ def _platform_capabilities(platform_code: str):
         return Capabilities()
 
 
-def _render_auth_challenge(request, account, result: LoginResult, return_to='login'):
+def _store_challenge_state(request, account, result: LoginResult):
+    """Persist the broker challenge state in the (encrypted) session."""
     if result.challenge_state:
         request.session[f'broker_auth_challenge_{account.pk}'] = encrypt_value(
             json.dumps({"created_at": time.time(), "state": result.challenge_state})
         )
-    return render(request, 'trading_accounts/broker_login.html', {
+
+
+def _pop_challenge_state(request, account) -> dict | None:
+    """Consume the stored challenge state, if any and still fresh."""
+    encrypted_state = request.session.pop(
+        f'broker_auth_challenge_{account.pk}', None
+    )
+    if not encrypted_state:
+        return None
+    try:
+        saved_challenge = json.loads(decrypt_value(encrypted_state))
+        if (
+            isinstance(saved_challenge, dict)
+            and time.time() - saved_challenge.get('created_at', 0) <= 600
+        ):
+            return saved_challenge.get('state')
+    except (InvalidToken, ValueError, TypeError, json.JSONDecodeError):
+        return None
+    return None
+
+
+def _render_manage_page(
+    request,
+    account: TradingAccount,
+    *,
+    account_form=None,
+    credentials_form=None,
+    challenge: LoginResult | None = None,
+    challenge_action: str = '',
+    error_message: str = '',
+):
+    """Render the single broker account management page."""
+    if account_form is None:
+        account_form = TradingAccountForm(instance=account)
+    if credentials_form is None:
+        credentials_form = BrokerCredentialsForm(instance=account)
+    return render(request, 'trading_accounts/account_manage.html', {
         'account': account,
-        'requires_2fa': result.requires_2fa,
-        'two_factor_methods': result.two_factor_methods or [],
-        'requires_captcha': result.requires_captcha,
-        'captcha_site_key': result.captcha_site_key,
-        'captcha_image_data': result.captcha_image_data,
-        'error_message': result.error_message,
-        'return_to': return_to,
+        'account_form': account_form,
+        'credentials_form': credentials_form,
+        'portfolios': account.portfolios.all(),
+        'can_discover': account.platform in DISCOVERABLE_PLATFORMS,
+        'can_sync_transactions': account.platform in (
+            SupportedPlatform.DEGIRO.code,
+            SupportedPlatform.ETORO.code,
+        ),
+        'challenge': challenge,
+        'challenge_action': challenge_action,
+        'error_message': error_message,
     })
-
-
-def _run_deferred_sync(request, account, return_to):
-    if return_to == 'positions':
-        result = sync_positions(account)
-    elif return_to == 'transactions_full':
-        result = sync_transactions(account, full_sync=True)
-    elif return_to == 'transactions_incremental':
-        result = sync_transactions(account, full_sync=False)
-    else:
-        messages.success(request, f"Connexion à {account.platform_name} réussie.")
-        return redirect('trading_accounts:account_list')
-
-    if result.success:
-        count = getattr(result, 'positions_synced', getattr(result, 'transactions_synced', 0))
-        label = 'position(s)' if return_to == 'positions' else 'transaction(s)'
-        messages.success(request, f"{count} {label} synchronisée(s).")
-    elif result.login_result and (result.login_result.requires_2fa or result.login_result.requires_captcha):
-        return _render_auth_challenge(request, account, result.login_result, return_to)
-    else:
-        messages.error(request, result.error_message or "Échec de la synchronisation.")
-    return redirect('trading_accounts:account_list')
 
 
 def _safe_origin_url(request):
@@ -115,7 +134,7 @@ def _safe_origin_url(request):
 def _enqueue_account_sync(request, account, kind):
     if not account.has_credentials:
         messages.error(request, "Configurez d'abord les identifiants broker.")
-        return redirect('trading_accounts:broker_credentials', pk=account.pk)
+        return redirect('trading_accounts:account_manage', pk=account.pk)
     job = TradingAccountSyncJob.objects.create(
         account=account,
         kind=kind,
@@ -402,7 +421,7 @@ class AccountTransactionsRedirectView(LoginRequiredMixin, View):
                 "Aucun portefeuille découvert pour ce compte. "
                 "Lancez la découverte des portefeuilles du broker.",
             )
-            return redirect('trading_accounts:account_update', pk=account_pk)
+            return redirect('trading_accounts:account_manage', pk=account_pk)
         return redirect(
             'trading_accounts:portfolio_transactions', portfolio_pk=portfolio.pk
         )
@@ -433,38 +452,6 @@ class TradingAccountCreateView(LoginRequiredMixin, CreateView):
             return self.form_invalid(form)
         
         messages.success(self.request, f"Compte '{form.instance.name}' créé avec succès!")
-        return super().form_valid(form)
-
-
-class TradingAccountUpdateView(LoginRequiredMixin, UpdateView):
-    """Modifier un compte de trading."""
-    
-    model = TradingAccount
-    form_class = TradingAccountForm
-    template_name = 'trading_accounts/account_form.html'
-    login_url = 'login'
-    success_url = reverse_lazy('trading_accounts:account_list')
-    
-    def get_queryset(self):
-        """Autoriser uniquement l'utilisateur propriétaire."""
-        return TradingAccount.objects.filter(user=self.request.user)
-
-    def get_context_data(self, **kwargs):
-        context = super().get_context_data(**kwargs)
-        context['portfolios'] = self.object.portfolios.all()
-        return context
-    
-    def form_valid(self, form):
-        """Valider avant de sauvegarder."""
-        # S'assurer que l'utilisateur reste le même
-        form.instance.user = self.request.user
-        try:
-            form.instance.full_clean()
-        except ValidationError as e:
-            form.add_error(None, e.message)
-            return self.form_invalid(form)
-        
-        messages.success(self.request, f"Compte '{form.instance.name}' modifié avec succès!")
         return super().form_valid(form)
 
 
@@ -576,24 +563,70 @@ class BrokerCredentialsForm(forms.Form):
         return account
 
 
-class BrokerCredentialsView(LoginRequiredMixin, View):
-    """Configurer les identifiants broker sans lancer de connexion."""
+class BrokerAccountManageView(LoginRequiredMixin, View):
+    """Page unique de gestion d'un compte broker.
 
-    template_name = 'trading_accounts/broker_credentials.html'
+    Regroupe les informations du compte, les identifiants broker (avec
+    test de connexion), la découverte des portefeuilles et la
+    synchronisation des transactions. Le POST est dispatché sur le champ
+    caché ``action``.
+    """
 
     def get_account(self, request: HttpRequest, pk: int) -> TradingAccount:
         return get_object_or_404(TradingAccount, pk=pk, user=request.user)
 
     def get(self, request: HttpRequest, pk: int) -> HttpResponseBase:
         account = self.get_account(request, pk)
-        form = BrokerCredentialsForm(instance=account)
-        return render(request, self.template_name, {
-            'account': account, 'form': form,
-            'continue_to': request.GET.get('continue_to', ''),
-        })
+        return _render_manage_page(request, account)
 
     def post(self, request: HttpRequest, pk: int) -> HttpResponseBase:
         account = self.get_account(request, pk)
+        action = request.POST.get('action', '')
+        handlers = {
+            'save_account': self._save_account,
+            'save_credentials': self._save_credentials,
+            'test_connection': self._test_connection,
+            'discover': self._discover,
+            'sync_full': lambda req, acc: _enqueue_account_sync(
+                req, acc, TradingAccountSyncJob.Kind.TRANSACTIONS_FULL
+            ),
+            'sync_incremental': lambda req, acc: _enqueue_account_sync(
+                req, acc, TradingAccountSyncJob.Kind.TRANSACTIONS_INCREMENTAL
+            ),
+        }
+        handler = handlers.get(action)
+        if handler is None:
+            messages.error(request, "Action inconnue.")
+            return redirect('trading_accounts:account_manage', pk=pk)
+        return handler(request, account)
+
+    def _manage_url(self, pk: int, anchor: str = '') -> str:
+        return f"{reverse('trading_accounts:account_manage', args=[pk])}{anchor}"
+
+    def _save_account(
+        self, request: HttpRequest, account: TradingAccount
+    ) -> HttpResponseBase:
+        form = TradingAccountForm(
+            request.POST, instance=account, user=request.user
+        )
+        if form.is_valid():
+            try:
+                form.instance.full_clean()
+            except ValidationError as error:
+                form.add_error(None, error.message)
+            else:
+                form.save()
+                messages.success(
+                    request, f"Compte '{account.name}' modifié avec succès!"
+                )
+                return redirect(
+                    'trading_accounts:account_manage', pk=account.pk
+                )
+        return _render_manage_page(request, account, account_form=form)
+
+    def _save_credentials(
+        self, request: HttpRequest, account: TradingAccount
+    ) -> HttpResponseBase:
         form = BrokerCredentialsForm(request.POST, instance=account)
         if form.is_valid():
             try:
@@ -601,126 +634,102 @@ class BrokerCredentialsView(LoginRequiredMixin, View):
             except ValidationError as error:
                 form.add_error(None, error.message)
             else:
-                messages.success(request, "Les identifiants du broker ont été enregistrés.")
-                if request.POST.get('continue_to') == 'discover_portfolios':
-                    return redirect(
-                        f"{reverse_lazy('trading_accounts:broker_login', args=[pk])}"
-                        "?return_to=discover_portfolios"
-                    )
-                return redirect('trading_accounts:account_list')
-        return render(request, self.template_name, {
-            'account': account, 'form': form,
-            'continue_to': request.POST.get('continue_to', ''),
-        })
+                messages.success(
+                    request, "Les identifiants du broker ont été enregistrés."
+                )
+                return redirect(
+                    'trading_accounts:account_manage', pk=account.pk
+                )
+        return _render_manage_page(request, account, credentials_form=form)
 
-
-class PortfolioDiscoveryView(LoginRequiredMixin, View):
-    """Start broker login and portfolio discovery from account settings."""
-
-    def post(self, request: HttpRequest, pk: int) -> HttpResponseBase:
-        account = get_object_or_404(TradingAccount, pk=pk, user=request.user)
-        if account.platform not in DISCOVERABLE_PLATFORMS:
-            messages.error(request, "La découverte de portefeuilles n’est pas disponible pour ce broker.")
-            return redirect('trading_accounts:account_update', pk=pk)
-        if not account.has_credentials:
-            return redirect(
-                f"{reverse_lazy('trading_accounts:broker_credentials', args=[pk])}"
-                "?continue_to=discover_portfolios"
-            )
-        return redirect(
-            f"{reverse_lazy('trading_accounts:broker_login', args=[pk])}"
-            "?return_to=discover_portfolios"
+    def _login_with_challenge(
+        self, request: HttpRequest, account: TradingAccount
+    ) -> LoginResult:
+        """Tenter une connexion broker en réutilisant le challenge en session."""
+        challenge_state = _pop_challenge_state(request, account)
+        return login_to_broker(
+            account,
+            account.broker_password,
+            request.POST.get('totp_code', '').strip() or None,
+            request.POST.get('captcha_solution', '').strip() or None,
+            challenge_state,
+            request.POST.get('sms_code', '').strip() or None,
+            request.POST.get('in_app_approved') == '1',
         )
 
+    def _test_connection(
+        self, request: HttpRequest, account: TradingAccount
+    ) -> HttpResponseBase:
+        # Enregistrer d'abord d'éventuelles modifications du formulaire
+        # d'identifiants, afin de tester les identifiants saisis.
+        credentials_form = BrokerCredentialsForm(request.POST, instance=account)
+        if credentials_form.is_valid():
+            try:
+                credentials_form.save()
+            except ValidationError as error:
+                credentials_form.add_error(None, error.message)
 
-class BrokerLoginView(LoginRequiredMixin, View):
-    """Vue pour se connecter au broker et stocker la session."""
-    
-    template_name = 'trading_accounts/broker_login.html'
-    
-    def get(self, request: HttpRequest, pk: int) -> HttpResponseBase:
-        account = get_object_or_404(
-            TradingAccount, pk=pk, user=request.user
-        )
-        
         if not account.has_credentials:
             messages.error(
                 request,
-                "Configurez d'abord les identifiants broker pour ce compte."
+                "Configurez d'abord les identifiants broker pour ce compte.",
             )
-            destination = reverse_lazy('trading_accounts:broker_credentials', args=[pk])
-            if request.GET.get('return_to') == 'discover_portfolios':
-                destination = f"{destination}?continue_to=discover_portfolios"
-            return redirect(destination)
-        
-        return _render_auth_challenge(
+            return _render_manage_page(
+                request, account, credentials_form=credentials_form
+            )
+
+        result = self._login_with_challenge(request, account)
+        if result.success:
+            messages.success(
+                request, f"Connexion à {account.platform_name} réussie."
+            )
+            return redirect('trading_accounts:account_manage', pk=account.pk)
+        if result.requires_2fa or result.requires_captcha:
+            _store_challenge_state(request, account, result)
+        return _render_manage_page(
             request,
             account,
-            LoginResult(success=False),
-            request.GET.get('return_to', 'login'),
+            credentials_form=credentials_form,
+            challenge=result,
+            challenge_action='test_connection',
         )
-    
-    def post(self, request: HttpRequest, pk: int) -> HttpResponseBase:
-        account = get_object_or_404(
-            TradingAccount, pk=pk, user=request.user
-        )
-        
+
+    def _discover(
+        self, request: HttpRequest, account: TradingAccount
+    ) -> HttpResponseBase:
+        if account.platform not in DISCOVERABLE_PLATFORMS:
+            messages.error(
+                request,
+                "La découverte de portefeuilles n'est pas disponible pour ce broker.",
+            )
+            return redirect('trading_accounts:account_manage', pk=account.pk)
         if not account.has_credentials:
             messages.error(
                 request,
-                "Configurez d'abord les identifiants broker pour ce compte."
+                "Configurez d'abord les identifiants broker pour ce compte.",
             )
-            destination = reverse_lazy('trading_accounts:broker_credentials', args=[pk])
-            if request.POST.get('return_to') == 'discover_portfolios':
-                destination = f"{destination}?continue_to=discover_portfolios"
-            return redirect(destination)
-        
+            return redirect('trading_accounts:account_manage', pk=account.pk)
+
+        challenge_state = _pop_challenge_state(request, account)
         totp_code = request.POST.get('totp_code', '').strip()
         sms_code = request.POST.get('sms_code', '').strip()
         email_code = request.POST.get('email_code', '').strip()
-        in_app_approved = request.POST.get('in_app_approved') == '1'
         captcha_solution = request.POST.get('captcha_solution', '').strip()
-        allowed_return_to = {
-            'login', 'positions', 'transactions_full', 'transactions_incremental',
-            'discover_portfolios',
-        }
-        return_to = request.POST.get('return_to', 'login')
-        if return_to not in allowed_return_to:
-            return_to = 'login'
+        in_app_approved = request.POST.get('in_app_approved') == '1'
 
-        challenge_session_key = f'broker_auth_challenge_{account.pk}'
-        encrypted_state = request.session.pop(challenge_session_key, None)
-        challenge_state = None
-        if encrypted_state:
-            try:
-                saved_challenge = json.loads(decrypt_value(encrypted_state))
-                if (
-                    isinstance(saved_challenge, dict)
-                    and time.time() - saved_challenge.get('created_at', 0) <= 600
-                ):
-                    challenge_state = saved_challenge.get('state')
-            except (InvalidToken, ValueError, TypeError, json.JSONDecodeError):
-                challenge_state = None
-
-        # Get password (either newly entered or stored)
-        password = account.broker_password
-        if not password:
-            messages.error(request, "Mot de passe broker requis.")
-            destination = reverse_lazy('trading_accounts:broker_credentials', args=[pk])
-            if return_to == 'discover_portfolios':
-                destination = f"{destination}?continue_to=discover_portfolios"
-            return redirect(destination)
-        
-        if return_to == 'discover_portfolios' and account.platform == SupportedPlatform.ETORO.code:
+        if account.platform == SupportedPlatform.ETORO.code:
             result = discover_etoro_portfolios(account)
             if result.success:
                 count = store_etoro_portfolios(account, result.portfolios or [])
                 messages.success(request, f"{count} compte(s) eToro découvert(s).")
-                return redirect(f"{reverse_lazy('trading_accounts:account_update', args=[pk])}#portfolios")
-            messages.error(request, result.error_message or "Échec de la découverte des comptes eToro.")
-            return redirect(f"{reverse_lazy('trading_accounts:account_update', args=[pk])}#portfolios")
+            else:
+                messages.error(
+                    request,
+                    result.error_message or "Échec de la découverte des comptes eToro.",
+                )
+            return redirect(self._manage_url(account.pk, '#portfolios'))
 
-        if return_to == 'discover_portfolios' and account.platform == SupportedPlatform.BOURSE_DIRECT.code:
+        if account.platform == SupportedPlatform.BOURSE_DIRECT.code:
             method = 'email' if email_code else 'sms' if sms_code else 'totp'
             result = discover_boursedirect_portfolios(
                 account,
@@ -729,58 +738,51 @@ class BrokerLoginView(LoginRequiredMixin, View):
                 method=method,
             )
             if result.login_result and result.login_result.requires_2fa:
-                return _render_auth_challenge(
-                    request, account, result.login_result, return_to
+                _store_challenge_state(request, account, result.login_result)
+                return _render_manage_page(
+                    request,
+                    account,
+                    challenge=result.login_result,
+                    challenge_action='discover',
                 )
             if result.success:
                 count = store_boursedirect_portfolios(account, result.portfolios or [])
                 messages.success(request, f"{count} portefeuille(s) découvert(s).")
-                return redirect(f"{reverse_lazy('trading_accounts:account_update', args=[pk])}#portfolios")
-            messages.error(request, result.error_message or "Échec de la découverte des portefeuilles.")
-            return redirect(f"{reverse_lazy('trading_accounts:account_update', args=[pk])}#portfolios")
-
-        if return_to == 'discover_portfolios' and account.platform == SupportedPlatform.DEGIRO.code:
-            result = discover_degiro_portfolios(
-                account,
-                totp_code=totp_code or None,
-                captcha_solution=captcha_solution or None,
-                challenge_state=challenge_state,
-                sms_code=sms_code or None,
-                in_app_approved=in_app_approved,
-            )
-            if result.login_result and (
-                result.login_result.requires_2fa or result.login_result.requires_captcha
-            ):
-                return _render_auth_challenge(
-                    request, account, result.login_result, return_to
+            else:
+                messages.error(
+                    request,
+                    result.error_message or "Échec de la découverte des portefeuilles.",
                 )
-            if result.success:
-                count = store_degiro_portfolios(account, result.portfolios or [])
-                messages.success(request, f"{count} portefeuille(s) découvert(s).")
-                return redirect(f"{reverse_lazy('trading_accounts:account_update', args=[pk])}#portfolios")
-            messages.error(request, result.error_message or "Échec de la découverte des portefeuilles.")
-            return redirect(f"{reverse_lazy('trading_accounts:account_update', args=[pk])}#portfolios")
+            return redirect(self._manage_url(account.pk, '#portfolios'))
 
-        # Attempt DeGiro login for the existing login/synchronization flow.
-        result = login_to_broker(
+        # DEGIRO (seule autre plateforme découvrable).
+        result = discover_degiro_portfolios(
             account,
-            password,
-            totp_code or None,
-            captcha_solution or None,
-            challenge_state,
-            sms_code or None,
-            in_app_approved,
+            totp_code=totp_code or None,
+            captcha_solution=captcha_solution or None,
+            challenge_state=challenge_state,
+            sms_code=sms_code or None,
+            in_app_approved=in_app_approved,
         )
-        
+        if result.login_result and (
+            result.login_result.requires_2fa or result.login_result.requires_captcha
+        ):
+            _store_challenge_state(request, account, result.login_result)
+            return _render_manage_page(
+                request,
+                account,
+                challenge=result.login_result,
+                challenge_action='discover',
+            )
         if result.success:
-            request.session.pop(challenge_session_key, None)
-            return _run_deferred_sync(request, account, return_to)
-        
-        if result.requires_2fa or result.requires_captcha:
-            return _render_auth_challenge(request, account, result, return_to)
-        
-        messages.error(request, result.error_message or "Échec de connexion")
-        return _render_auth_challenge(request, account, result, return_to)
+            count = store_degiro_portfolios(account, result.portfolios or [])
+            messages.success(request, f"{count} portefeuille(s) découvert(s).")
+        else:
+            messages.error(
+                request,
+                result.error_message or "Échec de la découverte des portefeuilles.",
+            )
+        return redirect(self._manage_url(account.pk, '#portfolios'))
 
 
 class SyncJobProgressView(LoginRequiredMixin, View):
@@ -926,18 +928,6 @@ class SyncJobStatusView(LoginRequiredMixin, View):
             'transactions_synced': job.transactions_synced,
             'origin_url': job.origin_url,
         })
-
-
-class BrokerSyncView(LoginRequiredMixin, View):
-    """Vue pour synchroniser les positions depuis le broker."""
-    
-    def post(self, request: HttpRequest, pk: int) -> HttpResponseBase:
-        account = get_object_or_404(
-            TradingAccount, pk=pk, user=request.user
-        )
-        return _enqueue_account_sync(
-            request, account, TradingAccountSyncJob.Kind.POSITIONS
-        )
 
 
 class BrokerTransactionSyncView(LoginRequiredMixin, View):

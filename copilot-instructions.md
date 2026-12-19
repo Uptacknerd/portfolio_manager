@@ -196,3 +196,13 @@ isort .
 ---
 
 **Last updated**: 2026-07-08
+
+## Git Conventions
+
+- **Commit messages must be written in English** (subject line + body),
+  even though the user communicates in French.
+- Use the imperative mood for the subject (e.g. "Consolidate broker
+  account management into a single page").
+- Keep the subject under 72 characters; add a blank line before the body.
+- The body lists the main changes as bullet points when the change is
+  non-trivial.

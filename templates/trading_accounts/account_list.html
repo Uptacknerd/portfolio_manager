@@ -100,25 +100,8 @@
                             </td>
                             <td>
                                 <div class="actions">
-                                    {% if account.has_credentials %}
-                                        <form method="post" action="{% url 'trading_accounts:broker_sync' account.pk %}" style="display:inline;">
-                                            {% csrf_token %}
-                                            <button type="submit" class="btn-small btn-sync" title="Synchroniser les positions; reconnexion si nécessaire">
-                                                🔄 Sync
-                                            </button>
-                                        </form>
-                                        <a href="{% url 'trading_accounts:broker_login' account.pk %}" class="btn-small btn-login" title="Se connecter au broker">
-                                            🔐 Login
-                                        </a>
-                                    {% endif %}
-                                    <a href="{% url 'trading_accounts:broker_credentials' account.pk %}" class="btn-small btn-login" title="Configurer les identifiants broker">
-                                        ⚙️ Config
-                                    </a>
-                                    <a href="{% url 'trading_accounts:account_update' account.pk %}" class="btn-small btn-edit">
-                                        ✏️ Modifier
-                                    </a>
-                                    <a href="{% url 'trading_accounts:account_delete' account.pk %}" class="btn-small btn-delete">
-                                        🗑️ Supprimer
+                                    <a href="{% url 'trading_accounts:account_manage' account.pk %}" class="btn-small btn-edit" title="Gérer ce compte">
+                                        ⚙️ Gérer
                                     </a>
                                 </div>
                             </td>

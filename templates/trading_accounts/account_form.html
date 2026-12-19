@@ -91,33 +91,6 @@
             </a>
         </div>
     </form>
-
-    {% if form.instance.pk %}
-        <section id="portfolios" class="form-section portfolio-section">
-            <h2>Portefeuilles du broker</h2>
-            {% if portfolios %}
-                <ul>
-                    {% for portfolio in portfolios %}
-                        <li>
-                            <strong>{{ portfolio.name }}</strong>
-                            {% if portfolio.broker_portfolio_id %}<small>{{ portfolio.broker_portfolio_id }}</small>{% endif %}
-                            {% if portfolio.account_type %}<span>({{ portfolio.account_type }})</span>{% endif %}
-                            {% if not portfolio.is_active %}<small>Inactif</small>{% endif %}
-                            <a href="{% url 'trading_accounts:portfolio_transactions' portfolio.pk %}">Transactions</a>
-                        </li>
-                    {% endfor %}
-                </ul>
-            {% else %}
-                <p>Aucun portefeuille découvert pour ce compte.</p>
-            {% endif %}
-            {% if form.instance.platform == 'BOURSE_DIRECT' or form.instance.platform == 'DEGIRO' or form.instance.platform == 'ETORO' %}
-                <form method="post" action="{% url 'trading_accounts:discover_portfolios' form.instance.pk %}">
-                    {% csrf_token %}
-                    <button type="submit" class="btn-submit">Découvrir les portefeuilles</button>
-                </form>
-            {% endif %}
-        </section>
-    {% endif %}
 </div>
 
 <style>
