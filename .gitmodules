@@ -6,7 +6,7 @@
 	url = git@github.com:Uptacknerd/boursedirect_api.git
 [submodule "packages/connectors/connector"]
 	path = packages/connectors/connector
-	url = https://github.com/Uptacknerd/connectors_contract.git
+	url = git@github.com:Uptacknerd/connectors_contract.git
 [submodule "packages/connectors/degiro_api"]
 	path = packages/connectors/degiro_api
 	url = git@github.com:Uptacknerd/degiro_api.git
