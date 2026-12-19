@@ -10,7 +10,7 @@
     </div>
 </div>
 
-<main class="sync-card" data-status-url="{{ status_url }}" data-origin-url="{{ job.origin_url }}">
+<main class="sync-card" data-status-url="{{ status_url }}" data-origin-url="{{ return_url }}">
     <p class="eyebrow">{{ job.account.platform_name }} · {{ job.account.name }}</p>
     <h1>Synchronisation du compte</h1>
 
@@ -74,7 +74,7 @@
             </ul>
         </div>
         <div class="result" id="result" hidden></div>
-        <a class="secondary return-link" id="return-link" href="{{ job.origin_url }}">Retour à la page précédente</a>
+        <a class="secondary return-link" id="return-link" href="{{ return_url }}">Retour à la page précédente</a>
     {% endif %}
 </main>
 
@@ -166,7 +166,7 @@
                 detail.textContent = '';
                 if (!redirected) {
                     redirected = true;
-                    window.setTimeout(() => { window.location.assign(job.origin_url); }, 2500);
+                    window.setTimeout(() => { window.location.assign(returnLink.href); }, 2500);
                 }
                 return;
             }

@@ -2171,6 +2171,23 @@ class SyncJobProgressViewTests(TestCase):
         self.assertContains(response, "Code TOTP")
         self.assertContains(response, 'name="totp_code"')
 
+    def test_progress_page_return_link_points_to_job_history(self):
+        job = TradingAccountSyncJob.objects.create(
+            account=self.account,
+            kind=TradingAccountSyncJob.Kind.POSITIONS,
+            status=TradingAccountSyncJob.Status.SUCCEEDED,
+            origin_url='/trading-accounts/',
+        )
+
+        response = self.client.get(reverse("trading_accounts:sync_job_detail", args=[job.pk]))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(
+            response,
+            f'href="{reverse("trading_accounts:sync_job_history")}"',
+        )
+        self.assertNotContains(response, 'href="/trading-accounts/"')
+
     def test_progress_page_renders_the_stage_checklist(self):
         job = TradingAccountSyncJob.objects.create(
             account=self.account,
