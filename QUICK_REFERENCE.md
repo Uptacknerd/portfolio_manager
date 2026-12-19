@@ -9,11 +9,11 @@ source venv/bin/activate
 # Start the server
 python manage.py runserver
 
-# Login URL
+# Login URL (after the /setup/ wizard created the admin account)
 http://localhost:8000/login/
-Credentials: admin / admin
 
-# New URLs ✨
+# Key URLs
+http://localhost:8000/setup/               # First-launch setup wizard
 http://localhost:8000/dashboard/           # Dashboard
 http://localhost:8000/trading-accounts/    # Account management
 ```
@@ -33,28 +33,28 @@ http://localhost:8000/trading-accounts/    # Account management
 ## 🗂️ Key Structure
 
 ```
-positions/
-├── models.py          # ORM models
-├── views.py           # Django views
-├── services/          # Business logic (Service Layer)
-├── api/
-│   ├── serializers.py # DRF Serializers
-│   └── views.py       # API endpoints
-└── tests/             # Unit tests
-trading_accounts/      # ✨ NEW - Account management
-├── models.py          # TradingPlatform, TradingAccount
-├── views.py           # CRUD CBVs
+portfolio/             # Django project (settings, urls, db)
+accounts/              # Authentication app
+├── views.py           # Login, logout, dashboard
+├── setup_views.py     # First-launch setup wizard (/setup/)
+├── middleware.py      # Setup-required redirect
+└── tests.py
+trading_accounts/      # Trading account management app
+├── models.py          # TradingAccount, TradingPortfolio, Position,
+│                      # TradingTransaction, CashMovementRecord,
+│                      # BrokerInstrument, TradingAccountSyncJob
+├── views.py           # CRUD + single management page + sync progress
+├── broker_service.py  # Broker synchronization orchestration (service layer)
+├── sync_jobs.py       # Background sync worker
+├── encryption.py      # Fernet encryption of broker credentials
+├── key_manager.py     # Master key (key file, first launch)
 ├── admin.py           # Admin interface
 ├── urls.py
-└── templates/
-
-
-integrations/
-├── brokers/           # API clients (Binance, Kraken, etc.)
-│   └── *_client.py
-├── llm/               # LLM clients (OpenAI, Claude, etc.)
-│   └── *_client.py
-└── cache/             # Redis, caching
+└── tests.py
+templates/             # Django templates (base, accounts, trading_accounts)
+packages/connectors/   # Broker connectors (degiro_api, boursedirect_api,
+                       # etoro_api, connector contract)
+packages/collectors/   # Data collectors (investing_api)
 ```
 
 ## ⚙️ Essential Commands
@@ -105,11 +105,8 @@ isort .                        # Sort imports
 
 | File | Usage |
 |---------|-------|
-| `.instructions.md` | Main - Claude/Copilot instructions |
-| `copilot-instructions.md` | GitHub Copilot root |
-| `.github/copilot-instructions.md` | Official GitHub Copilot |
-| `.prompt.md` | Prompt templates |
-| `.agent.md` | Specialized agent modes |
+| `copilot-instructions.md` | GitHub Copilot root instructions |
+| `.claude/agents/*.md` | Specialized agent definitions (coordinator, coder, tester, reviewer, security, researcher, code-organization) |
 | `INSTRUCTIONS_GUIDE.md` | Guide on how to use them |
 
 ## 💡 Service pattern example
@@ -155,19 +152,17 @@ class TestPortfolioAnalyzer:
 ## 🔌 API client pattern
 
 ```python
-# integrations/brokers/binance_client.py
-from rate_limit import RateLimiter
-from retry import retry
+# packages/connectors/<broker>_api/ — implement the BrokerConnector contract
+from connector import BrokerConnector
 
-class BinanceClient:
-    def __init__(self, api_key: str, api_secret: str):
-        self.rate_limiter = RateLimiter(1200, period=60)
-    
-    @retry(max_attempts=3, backoff=2)
-    def get_portfolio(self) -> dict:
-        """Fetches portfolio."""
-        self.rate_limiter.wait()
-        # API call
+class MyBrokerConnector(BrokerConnector):
+    async def login(self, credentials) -> LoginResult:
+        """Authenticates and returns the session or a challenge."""
+        ...
+
+    async def get_positions(self) -> list:
+        """Fetches open positions."""
+        ...
 ```
 
 ## 🎯 Useful prompts
@@ -215,15 +210,14 @@ Requirements:
 - Prevention
 ```
 
-## 📊 Phase 1 - Checklist
+## 📊 Progress Checklist
 
-- [x] Authentication
-- [ ] Data models
-- [ ] Frontend visualization
+- [x] Authentication + first-launch setup wizard
+- [x] Data models (accounts, portfolios, positions, transactions, cash movements)
+- [x] Frontend visualization (lists, charts, sync progress)
+- [x] Broker connectors: Degiro, Bourse Direct, eToro
 - [ ] REST API
-- [ ] Binance integration
-- [ ] Basic analyses
-- [ ] Tests 90%+
+- [ ] LLM-powered analyses
 
 ## 🔗 Resources
 
@@ -234,6 +228,4 @@ Requirements:
 
 ---
 
-**TIP**: Check `.prompt.md` for ready-to-adapt prompt templates!
-
-**Version**: 1.0 | **Date**: 2026-07-08
+**Version**: 1.1 | **Date**: 2026-12-19

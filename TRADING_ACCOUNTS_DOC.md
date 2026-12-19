@@ -25,13 +25,14 @@ The trading account management application lets users configure their accounts w
 **URL**: `/trading-accounts/create/`
 
 ### 3. **Edit an account** (UPDATE)
+- Done from the single management page (see below)
 - Allows changing:
   - Account name
   - Platform
   - Status (Active/Inactive)
 - Full validation
 
-**URL**: `/trading-accounts/<id>/edit/`
+**URL**: `/trading-accounts/<id>/manage/` (action `save_account`)
 
 ### 4. **Delete an account** (DELETE)
 - Confirmation page with a warning
@@ -42,13 +43,16 @@ The trading account management application lets users configure their accounts w
 
 ### 5. **Broker credentials and session**
 - Username, password and session token encrypted (Fernet) in the database
-- Credentials page: `/trading-accounts/<id>/broker-credentials/`
-- Broker login page (2FA TOTP, SMS, in-app, captcha): `/trading-accounts/<id>/broker-login/`
+- Credentials are edited on the single management page:
+  `/trading-accounts/<id>/manage/` (action `save_credentials`)
+- Broker login (2FA TOTP, SMS, in-app, captcha) is triggered from the same
+  page via the connection test (action `test_connection`); the challenge is
+  answered inline and its state is kept encrypted in the session
 - The session is reused as long as it is valid; automatic re-login if rejected
 
 ### 6. **Portfolio discovery**
 - Degiro: a broker account can contain several portfolios; discovery
-  (`/trading-accounts/<id>/discover-portfolios/`) fetches them and creates a
+  (management page, action `discover`) fetches them and creates a
   `TradingPortfolio` for each broker portfolio.
 - eToro: authentication via API keys (API key + user key).
 
@@ -56,11 +60,16 @@ The trading account management application lets users configure their accounts w
 Three types of tasks, run in the background (in-process worker) with a
 dedicated progress page:
 
-| Task | URL | Effect |
+All sync actions are triggered from the management page
+(`/trading-accounts/<id>/manage/`) and run in the background:
+
+| Task | Action | Effect |
 |---|---|---|
-| Positions | `/trading-accounts/<id>/broker-sync/` | Positions + cash balances + instrument reference, then incremental transactions bounded by the snapshot date |
-| Incremental transactions | `/trading-accounts/<id>/transactions-sync/incremental/` | Transactions and cash movements since the last known movement (since the epoch if the database is empty) |
-| Full transactions | `/trading-accounts/<id>/transactions-sync/full/` | Entire history since 1970 |
+| Full transactions | `sync_full` | Refreshes positions, cash balances and instrument reference, then downloads the entire transaction history (bounded by the snapshot date) |
+| Incremental transactions | `sync_incremental` | Refreshes positions, then transactions and cash movements since the last known movement (since the epoch if the database is empty) |
+
+The transaction sync URLs remain available for programmatic use, but the UI
+goes through the management page.
 
 **Progress page** (`/sync-jobs/<id>/`): spinner, progress bar and
 checklist of steps (Login → Positions → Download → Transactions →
@@ -138,9 +147,12 @@ Background synchronization task:
 
 ### Views (Class-Based Views)
 
-- **Account CRUD**: `TradingAccountListView`, `CreateView`, `DeleteView`
+- **Account CRUD**: `TradingAccountListView`, `TradingAccountCreateView`,
+  `TradingAccountDeleteView`
 - **Broker management**: `BrokerAccountManageView` (single page: information,
-  credentials, connection test, portfolio discovery, sync)
+  credentials, connection test, portfolio discovery, sync — POST actions
+  `save_account`, `save_credentials`, `test_connection`, `discover`,
+  `sync_full`, `sync_incremental`)
 - **Sync**: `BrokerTransactionSyncView`,
   `FullBrokerTransactionSyncView`, `SyncJobProgressView`, `SyncJobStatusView`
 - **Browsing**: `AllPositionsView`, `AllTransactionsView`,
@@ -169,12 +181,11 @@ Accounts and platforms are managed in the Django admin:
 
 ### To synchronize a Degiro account
 
-1. Enter the broker credentials (credentials page)
-2. Log in to the broker (2FA if requested)
+1. Open the management page `/trading-accounts/<id>/manage/`
+2. Enter the broker credentials and test the connection (2FA if requested)
 3. Run portfolio discovery
-4. Run **Positions** (fills in positions, cash and names of held instruments)
-5. Run **Full transactions** if historical instrument identifiers
-   are still missing from the reference table
+4. Run **Full transactions** (refreshes positions, cash and instrument
+   reference, then downloads the transaction history)
 
 ### To browse transactions
 
@@ -212,18 +223,15 @@ uv run --with pytest --with pytest-asyncio python -m pytest \
 |-------|-------------|
 | `/trading-accounts/` | Account list |
 | `/trading-accounts/create/` | Create an account |
-| `/trading-accounts/<id>/edit/` | Edit an account |
+| `/trading-accounts/<id>/manage/` | Single management page (edit, credentials, connection test, discovery, sync) |
 | `/trading-accounts/<id>/delete/` | Delete an account |
-| `/trading-accounts/<id>/broker-credentials/` | Broker credentials |
-| `/trading-accounts/<id>/broker-login/` | Broker login (2FA/captcha) |
-| `/trading-accounts/<id>/discover-portfolios/` | Portfolio discovery |
-| `/trading-accounts/<id>/broker-sync/` | Position sync |
-| `/trading-accounts/<id>/transactions-sync/incremental/` | Incremental sync |
-| `/trading-accounts/<id>/transactions-sync/full/` | Full sync |
+| `/trading-accounts/<id>/transactions-sync/incremental/` | Incremental sync (programmatic) |
+| `/trading-accounts/<id>/transactions-sync/full/` | Full sync (programmatic) |
 | `/sync-jobs/<id>/` | Sync progress page |
 | `/sync-jobs/<id>/status/` | JSON status (polling) |
 | `/positions/` | Position list |
 | `/transactions/` | Transaction list |
+| `/trading-accounts/<id>/transactions/` | Account transactions (redirects to its portfolio) |
 | `/portfolios/<id>/transactions/` | Portfolio transactions |
 | `/charts/` | Currency trend charts |
 

@@ -5,7 +5,7 @@ A Django web application with login/password authentication.
 ## 📋 Features
 
 - ✅ Login page with secure authentication
-- ✅ Pre-configured admin user (admin/admin)
+- ✅ First-launch setup wizard (`/setup/`) creating the admin account
 - ✅ Built-in Django admin panel
 - ✅ Logout and session management
 - ✅ Modern, responsive interface
@@ -144,9 +144,8 @@ python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().d
 
 Inject the same key into every Django process and every synchronization
 worker. Keep a protected backup: changing or losing this key
-makes already-encrypted secrets unreadable. Migration `0007` re-encrypts the
-existing credentials and secrets with the active key; so set the key before
-running it and keep it.
+makes already-encrypted secrets unreadable. After rotating the key, re-encrypt
+the existing records with `python manage.py reencrypt_secrets` (see above).
 
 ### Threat model limits
 
@@ -165,8 +164,8 @@ portfolio manager - monorepo/
 │   ├── settings.py         # Django configuration
 │   └── urls.py             # Main routes
 ├── accounts/               # Authentication app
-│   ├── templates/accounts/ # Login, logout, dashboard
-│   ├── views.py            # LoginView, LogoutView
+│   ├── views.py            # LoginView, LogoutView, dashboard
+│   ├── setup_views.py      # First-launch setup wizard (/setup/)
 │   └── urls.py
 ├── trading_accounts/       # Trading accounts management app
 │   ├── models.py           # TradingAccount, TradingPortfolio, Position,
@@ -187,13 +186,15 @@ portfolio manager - monorepo/
 │   │   ├── currency_charts.html
 │   │   └── sync_progress.html      # Step-by-step sync progress
 │   └── migrations/
-├── templates/
+├── templates/              # Django templates (base, accounts, trading_accounts)
 │   └── base.html           # Base template
+├── docs/                   # Technical and user manuals
 ├── packages/connectors/    # Broker connectors (installable packages)
 │   ├── connector/          # Common contract (connectors-contract)
 │   ├── degiro_api/         # Degiro connector (API.md, README.md)
 │   ├── boursedirect_api/
 │   └── etoro_api/
+├── packages/collectors/    # Data collectors (investing_api)
 ├── static/                 # Static files (CSS, JS, images)
 ├── manage.py
 ├── setup_platforms.py      # Supported platforms (SupportedPlatform)
@@ -260,15 +261,18 @@ Then go to [http://localhost:8000/login/](http://localhost:8000/login/)
 
 - The SQLite database (`db.sqlite3`) is created automatically
 - Django migrations are applied automatically
-- All created users are administrators by default
+- The first-launch wizard creates a single superuser account
 - For production, set `DJANGO_DEBUG=0` and restrict
   `DJANGO_ALLOWED_HOSTS` (see "Secure deployment" above)
 
 ## ⚙️ Dependencies
 
-- Django 4.2.11
+- Django 5.2.20
 - Python 3.11+
-- python-dotenv (optional, for environment variables)
+- cryptography (Fernet encryption of broker secrets)
+- python-dotenv (environment variables)
+- Local packages: `connectors-contract`, `degiro-api`, `boursedirect-api`,
+  `etoro-api`, `investing-api` (see `pyproject.toml`)
 
 ## 📚 Resources
 
@@ -276,8 +280,8 @@ Then go to [http://localhost:8000/login/](http://localhost:8000/login/)
 - [Degiro connector — API](packages/connectors/degiro_api/API.md)
 - [Degiro connector — README](packages/connectors/degiro_api/README.md)
 - [Django documentation](https://docs.djangoproject.com/)
-- [Django Authentication](https://docs.djangoproject.com/en/4.2/topics/auth/)
-- [Django Admin](https://docs.djangoproject.com/en/4.2/ref/contrib/admin/)
+- [Django Authentication](https://docs.djangoproject.com/en/5.2/topics/auth/)
+- [Django Admin](https://docs.djangoproject.com/en/5.2/ref/contrib/admin/)
 
 ## 💡 Tips
 
@@ -287,4 +291,4 @@ Then go to [http://localhost:8000/login/](http://localhost:8000/login/)
 
 ---
 
-**Application built with Django 4.2.11** ✨
+**Application built with Django 5.2.20** ✨
