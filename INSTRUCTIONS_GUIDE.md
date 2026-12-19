@@ -1,180 +1,180 @@
-# 📚 Guide des Fichiers d'Instructions Copilot/Claude
+# 📚 Guide to Copilot/Claude Instruction Files
 
-Votre projet est maintenant configuré avec des instructions optimisées pour Copilot et Claude. Voici comment les utiliser.
+Your project is now configured with instructions optimized for Copilot and Claude. Here is how to use them.
 
-## 📁 Fichiers créés
+## 📁 Files created
 
-### 1. **`.instructions.md`** (Principal)
-- **Usage**: Charger automatiquement par Claude/Copilot dans le workspace
-- **Contenu**: Documentation complète du projet
-  - Architecture et stack technique
-  - Conventions de code (PEP 8 strict)
-  - Organisation des fichiers
-  - Patterns recommandés
-  - Notes de sécurité et performance
-- **Quand utilisé**: À chaque conversation dans ce workspace
+### 1. **`.instructions.md`** (Main)
+- **Usage**: Automatically loaded by Claude/Copilot in the workspace
+- **Content**: Complete project documentation
+  - Architecture and tech stack
+  - Code conventions (strict PEP 8)
+  - File organization
+  - Recommended patterns
+  - Security and performance notes
+- **When used**: In every conversation in this workspace
 
-### 2. **`copilot-instructions.md`** (Root du projet)
-- **Usage**: Détecté automatiquement par GitHub Copilot
-- **Contenu**: Instructions concises pour GitHub Copilot
-  - Vue d'ensemble du projet
-  - Standards de code
-  - Pièges à éviter
+### 2. **`copilot-instructions.md`** (Project root)
+- **Usage**: Automatically detected by GitHub Copilot
+- **Content**: Concise instructions for GitHub Copilot
+  - Project overview
+  - Code standards
+  - Pitfalls to avoid
   - Quick reference
-- **Quand utilisé**: Lorsque vous utilisez Copilot dans VS Code
+- **When used**: When you use Copilot in VS Code
 
 ### 3. **`.github/copilot-instructions.md`** (Alternative)
-- **Usage**: Format GitHub Copilot officiel
-- **Contenu**: Version française complète du projet
-- **Quand utilisé**: Référence sur GitHub, projets collaboratifs
+- **Usage**: Official GitHub Copilot format
+- **Content**: Complete French version of the project
+- **When used**: Reference on GitHub, collaborative projects
 
 ### 4. **`.prompt.md`** (Templates)
-- **Usage**: Exemples de prompts pour tâches spécifiques
-- **Contenu**: 
-  - 8 catégories de prompts
-  - Templates prêts à copier/adapter
-  - Tips pour prompts efficaces
-  - Exemples de bons prompts
-- **Quand utilisé**: Avant de poser une question complexe à Copilot/Claude
+- **Usage**: Example prompts for specific tasks
+- **Content**: 
+  - 8 prompt categories
+  - Ready-to-copy/adapt templates
+  - Tips for effective prompts
+  - Examples of good prompts
+- **When used**: Before asking Copilot/Claude a complex question
 
-### 5. **`.agent.md`** (Modes spécialisés)
-- **Usage**: Définit des modes d'agent pour différents contextes
-- **Contenu**:
-  - Mode `code-strict`: Code + tests stricts
-  - Mode `architecture`: Design et planning
-  - Mode `debug`: Déboguer et optimiser
-  - Mode `integration`: Intégrer APIs
-  - Mode `test-driven`: TDD avec 90%+ couverture
-  - Mode `docs`: Documentation complète
-  - Mode `security`: Audit sécurité
-- **Quand utilisé**: Ajouter le mode au début de votre prompt
+### 5. **`.agent.md`** (Specialized modes)
+- **Usage**: Defines agent modes for different contexts
+- **Content**:
+  - `code-strict` mode: Code + strict tests
+  - `architecture` mode: Design and planning
+  - `debug` mode: Debugging and optimization
+  - `integration` mode: Integrating APIs
+  - `test-driven` mode: TDD with 90%+ coverage
+  - `docs` mode: Complete documentation
+  - `security` mode: Security audit
+- **When used**: Add the mode at the beginning of your prompt
 
 ---
 
-## 🚀 Comment utiliser efficacement
+## 🚀 How to use it effectively
 
-### Scénario 1: Créer une nouvelle feature
+### Scenario 1: Create a new feature
 
 ```markdown
 # Mode: architecture + test-driven
 
-Je dois créer un service pour analyser les positions du portfolio.
+I need to create a service to analyze portfolio positions.
 
-Objectif:
-- Calculer ROI, Sharpe ratio, drawdown max
-- Filtrer par période (daily/weekly/monthly/yearly)
-- Retourner dict avec toutes les métriques
+Goal:
+- Calculate ROI, Sharpe ratio, max drawdown
+- Filter by period (daily/weekly/monthly/yearly)
+- Return dict with all metrics
 
-Demandes:
-1. Architecture proposée (quelle structure)
-2. Code complet du service
-3. Tests avec 90%+ couverture
+Requests:
+1. Proposed architecture (which structure)
+2. Complete service code
+3. Tests with 90%+ coverage
 ```
 
-→ Copilot/Claude répondra en respectant les modes et conventions du projet
+→ Copilot/Claude will respond while respecting the project's modes and conventions
 
-### Scénario 2: Intégrer une nouvelle API (ex: Binance)
+### Scenario 2: Integrate a new API (e.g. Binance)
 
 ```markdown
 # Mode: integration + code-strict
 
-Je dois intégrer l'API Binance pour lire le portfolio utilisateur.
+I need to integrate the Binance API to read the user's portfolio.
 
 API: https://binance-docs.com/...
 Rate limit: 1200 req/min
 Auth: API Key + Secret
 
-Demandes:
+Requests:
 - Client class (integrations/brokers/binance_client.py)
 - Rate limiting + retry logic
-- Gestion sécurisée secrets (.env)
-- Tests mocks complets
+- Secure secrets management (.env)
+- Complete mock tests
 ```
 
-→ Code production-ready avec tous les pièges couverts
+→ Production-ready code with all the pitfalls covered
 
-### Scénario 3: Déboguer une performance
+### Scenario 3: Debug a performance issue
 
 ```markdown
 # Mode: debug + performance
 
-J'ai un problème de performance dans la vue des positions.
+I have a performance problem in the positions view.
 
 Stack trace:
-[COLLER LE TRACE]
+[PASTE THE TRACE]
 
-Contexte:
-- Fichier: positions/views.py::portfolio_list
-- Temps actuel: 5 secondes (trop lent)
+Context:
+- File: positions/views.py::portfolio_list
+- Current time: 5 seconds (too slow)
 - Expected: < 500ms
 
-Demandes:
+Requests:
 - Root cause analysis
-- Code optimisé
-- Vérifier N+1 queries
-- Tests avant/après
+- Optimized code
+- Check for N+1 queries
+- Before/after tests
 ```
 
-→ Analyse approfondie avec solutions et prévention
+→ In-depth analysis with solutions and prevention
 
-### Scénario 4: Écrire des tests pour une fonction existante
+### Scenario 4: Write tests for an existing function
 
 ```markdown
 # Mode: test-driven
 
-Je dois tester la fonction `calculate_metrics` (positions/services/portfolio_analyzer.py).
+I need to test the `calculate_metrics` function (positions/services/portfolio_analyzer.py).
 
-Cette fonction:
-- Prend portfolio_id (int) et period (str)
-- Retourne dict avec ROI, Sharpe, drawdown
-- Lève PortfolioNotFound si portfolio n'existe pas
-- Lève InvalidPeriod si période invalide
+This function:
+- Takes portfolio_id (int) and period (str)
+- Returns dict with ROI, Sharpe, drawdown
+- Raises PortfolioNotFound if the portfolio doesn't exist
+- Raises InvalidPeriod if the period is invalid
 
-Demandes:
-- Tests pytest complets
+Requests:
+- Complete pytest tests
 - Coverage 90%+
-- Tests happy path + edge cases + erreurs
-- Fixtures reusables
+- Happy path + edge cases + error tests
+- Reusable fixtures
 ```
 
-→ Suite de tests prête à utiliser
+→ Ready-to-use test suite
 
 ---
 
-## 💡 Tips pour de meilleurs résultats
+## 💡 Tips for better results
 
-### ✅ À FAIRE
-1. **Commencer par le mode pertinent** (`# Mode: code-strict`, etc.)
-2. **Donner contexte complet** (What, Why, Where, When)
-3. **Inclure les contraintes** (PEP 8, 90% tests, etc.)
-4. **Paster code/traces pertinentes** au lieu de décrire
-5. **Être spécifique** plutôt que vague
-6. **Vérifier et adapter** la réponse si nécessaire
+### ✅ DO
+1. **Start with the relevant mode** (`# Mode: code-strict`, etc.)
+2. **Provide full context** (What, Why, Where, When)
+3. **Include the constraints** (PEP 8, 90% tests, etc.)
+4. **Paste relevant code/traces** instead of describing them
+5. **Be specific** rather than vague
+6. **Verify and adapt** the response if necessary
 
-### ❌ À ÉVITER
-1. ❌ Prompt trop vague: "aide-moi à coder" sans contexte
-2. ❌ Oublier les contraintes du projet
-3. ❌ Mélanger plusieurs demandes dans un prompt
-4. ❌ Coller des secrets (API keys, passwords)
-5. ❌ Ignorer la réponse sans adapter si différente
-6. ❌ Supposer sans demander contexte manquant
+### ❌ AVOID
+1. ❌ Too vague a prompt: "help me code" without context
+2. ❌ Forgetting the project's constraints
+3. ❌ Mixing several requests in one prompt
+4. ❌ Pasting secrets (API keys, passwords)
+5. ❌ Ignoring the response without adapting it if it differs
+6. ❌ Assuming instead of asking for missing context
 
 ---
 
-## 📖 Conventions rappel rapide
+## 📖 Quick reminder of conventions
 
 ### Python
 ```python
 # ✅ Correct
 def calculate_portfolio_roi(portfolio_id: int, period: str = 'monthly') -> dict:
-    """Calcule le ROI du portfolio.
+    """Calculates the portfolio ROI.
     
     Args:
-        portfolio_id: ID unique du portfolio
-        period: Période d'analyse (daily/weekly/monthly/yearly)
+        portfolio_id: Unique portfolio ID
+        period: Analysis period (daily/weekly/monthly/yearly)
     
     Returns:
-        Dict avec ROI en pourcentage
+        Dict with ROI as a percentage
     """
     pass
 
@@ -188,7 +188,7 @@ def calcPortfolioROI(portfolio_id, period='monthly'):
 ```python
 # ✅ Correct
 def test_calculate_metrics_valid_portfolio():
-    """Test calcul metrics pour portfolio valide."""
+    """Test metrics calculation for a valid portfolio."""
     analyzer = PortfolioAnalyzerService()
     result = analyzer.calculate_metrics(portfolio_id=1)
     assert 'roi' in result
@@ -207,7 +207,7 @@ class BinanceClient:
     
     @retry(max_attempts=3)
     def get_portfolio(self) -> dict:
-        """Récupère portfolio utilisateur."""
+        """Retrieves the user's portfolio."""
         pass
 
 # ❌ Incorrect
@@ -218,74 +218,74 @@ class Binance:
 
 ---
 
-## 🎯 Priorités Phase 1 (Rappel)
+## 🎯 Phase 1 priorities (Reminder)
 
-- [x] ✅ Authentification basique (DONE)
-- [ ] 🔄 Modèles de données (Position, Portfolio, Asset)
-- [ ] 🔄 Visualisation frontend des positions
-- [ ] 🔄 API REST endpoints
-- [ ] 🔄 Intégration Binance
-- [ ] 🔄 Analyses ROI/allocations
-- [ ] 🔄 Tests 90%+ couverture
-
----
-
-## 🆘 Besoin d'aide?
-
-### Si vous avez une question...
-1. Consultez `.prompt.md` pour un template pertinent
-2. Choisissez le mode approprié (`.agent.md`)
-3. Copiez/adaptez le template à votre besoin
-4. Posez la question à Copilot/Claude
-
-### Si quelque chose ne semble pas PEP 8...
-1. Vérifiez contre les conventions dans `.instructions.md`
-2. Utilisez `# Mode: code-strict` pour forcer les standards
-3. N'hésitez pas à demander refactoring/correction
-
-### Si vous trouvez une limite...
-- Détaillez le contexte complet
-- Mentionnez les contraintes (performances, coûts LLM, etc.)
-- Demandez les options/trade-offs
+- [x] ✅ Basic authentication (DONE)
+- [ ] 🔄 Data models (Position, Portfolio, Asset)
+- [ ] 🔄 Frontend visualization of positions
+- [ ] 🔄 REST API endpoints
+- [ ] 🔄 Binance integration
+- [ ] 🔄 ROI/allocation analyses
+- [ ] 🔄 Tests with 90%+ coverage
 
 ---
 
-## 🔄 Mise à jour des instructions
+## 🆘 Need help?
 
-Si le projet évolue significativement:
-1. Mettez à jour `.instructions.md` (le fichier principal)
-2. Synchronisez les changements dans `copilot-instructions.md`
-3. Ajoutez de nouveaux templates dans `.prompt.md` si nécessaire
-4. Mettez à jour `.agent.md` avec nouveaux modes si pertinent
+### If you have a question...
+1. Check `.prompt.md` for a relevant template
+2. Choose the appropriate mode (`.agent.md`)
+3. Copy/adapt the template to your needs
+4. Ask the question to Copilot/Claude
 
----
+### If something doesn't look PEP 8-compliant...
+1. Check against the conventions in `.instructions.md`
+2. Use `# Mode: code-strict` to enforce the standards
+3. Feel free to ask for refactoring/correction
 
-## 📋 Checklist intégration
-
-Après une première utilisation:
-
-- [ ] Vous avez lu `.instructions.md` complètement
-- [ ] Vous comprenez les conventions PEP 8 du projet
-- [ ] Vous connaissez les patterns (Service Layer, etc.)
-- [ ] Vous avez un template de prompt adapté à votre besoin
-- [ ] Vous utilisez un mode d'agent pertinent
-- [ ] Vous testez toutes les features à 90%+
+### If you hit a limitation...
+- Detail the full context
+- Mention the constraints (performance, LLM costs, etc.)
+- Ask for options/trade-offs
 
 ---
 
-## 🌟 Bonnes pratiques
+## 🔄 Updating the instructions
 
-1. **Toujours utiliser un mode** (`# Mode: ...`)
-2. **Inclure le contexte complet** dans le prompt
-3. **Vérifier et adapter** la réponse (c'est une base, pas final)
-4. **Respecter les conventions** du projet
-5. **Tester 90%+** avant de merger
-6. **Documenter** les décisions architecturales
-
----
-
-**Vous êtes maintenant prêt! 🚀 Commencez par consulter `.prompt.md` pour un prompt d'exemple, puis utilisez le mode approprié pour votre tâche.**
+If the project evolves significantly:
+1. Update `.instructions.md` (the main file)
+2. Synchronize the changes in `copilot-instructions.md`
+3. Add new templates in `.prompt.md` if necessary
+4. Update `.agent.md` with new modes if relevant
 
 ---
 
-**Créé**: 2026-07-08 | **Version**: 1.0
+## 📋 Integration checklist
+
+After a first use:
+
+- [ ] You have read `.instructions.md` completely
+- [ ] You understand the project's PEP 8 conventions
+- [ ] You know the patterns (Service Layer, etc.)
+- [ ] You have a prompt template suited to your needs
+- [ ] You use a relevant agent mode
+- [ ] You test all features at 90%+
+
+---
+
+## 🌟 Best practices
+
+1. **Always use a mode** (`# Mode: ...`)
+2. **Include full context** in the prompt
+3. **Verify and adapt** the response (it's a starting point, not final)
+4. **Respect the project's conventions**
+5. **Test at 90%+** before merging
+6. **Document** architectural decisions
+
+---
+
+**You're now ready! 🚀 Start by checking `.prompt.md` for an example prompt, then use the appropriate mode for your task.**
+
+---
+
+**Created**: 2026-07-08 | **Version**: 1.0
