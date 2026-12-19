@@ -22,6 +22,7 @@ from django.utils.dateparse import parse_datetime
 from django.db import transaction
 from django.db.models import Max
 from cryptography.fernet import InvalidToken
+import httpx
 
 from degiro_api import DegiroClient
 from degiro_api.cash_classification import CashMovementKind, classify_cash_movement
@@ -737,6 +738,25 @@ def _clear_session(account: TradingAccount) -> None:
     account.save(update_fields=["_session_token", "session_expires_at", "updated_at"])
 
 
+def _network_error_message(error: httpx.HTTPError) -> str:
+    """Build a readable French message for a network failure.
+
+    httpx exceptions often stringify to an empty string (e.g. timeouts),
+    which used to leave the sync UI with no explanation at all.
+    """
+    detail = str(error).strip()
+    if isinstance(error, httpx.TimeoutException):
+        return "Erreur réseau : le broker Degiro n’a pas répondu dans les temps. Réessayez."
+    if isinstance(error, httpx.ConnectError):
+        return "Erreur réseau : impossible de joindre le broker Degiro. Vérifiez votre connexion."
+    if detail:
+        return f"Erreur réseau : {detail}"
+    return (
+        "Erreur réseau : la connexion au broker Degiro a échoué. "
+        "Vérifiez votre connexion et réessayez."
+    )
+
+
 def _fetch_with_auto_login(
     account: TradingAccount,
     fetch,
@@ -819,6 +839,14 @@ def sync_positions(
         return SyncResult(
             success=False,
             error_message=f"Erreur Degiro: {e}",
+        )
+    except httpx.HTTPError as e:
+        # Network failures are not DegiroError; report them readably instead
+        # of letting an empty message reach the UI.
+        logger.exception("Degiro network error during positions sync")
+        return SyncResult(
+            success=False,
+            error_message=_network_error_message(e),
         )
 
     if isinstance(positions, LoginResult):
@@ -913,6 +941,14 @@ def sync_transactions(
         return TransactionSyncResult(
             success=False,
             error_message=f"Erreur Degiro: {exc}",
+        )
+    except httpx.HTTPError as exc:
+        # Network failures are not DegiroError; report them readably instead
+        # of letting an empty message reach the UI.
+        logger.exception("Degiro network error during transaction sync")
+        return TransactionSyncResult(
+            success=False,
+            error_message=_network_error_message(exc),
         )
 
     if isinstance(fetch_result, LoginResult):
@@ -1095,7 +1131,14 @@ def _sync_etoro_transactions(
         return TransactionSyncResult(success=False, error_message=f"Erreur eToro: {exc}")
 
     synced_count = _persist_etoro_transactions(
-        portfolio, transactions, progress_callback=progress_callback
+        portfolio,
+        transactions,
+        progress_callback=(
+            lambda percent, processed, total: progress_callback(
+                "transactions", percent, processed, total
+            )
+            if progress_callback else None
+        ),
     )
     return TransactionSyncResult(success=True, transactions_synced=synced_count)
 

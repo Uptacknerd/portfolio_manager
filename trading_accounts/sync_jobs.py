@@ -145,7 +145,12 @@ def _run_sync_job(job_id: int) -> None:
             job = TradingAccountSyncJob.objects.get(pk=job_id)
             job.status = TradingAccountSyncJob.Status.FAILED
             job.progress_message = "La synchronisation a échoué."
-            job.error_message = str(exc)
+            # str(exc) can be empty (e.g. some network errors); never leave
+            # the UI without an explanation.
+            job.error_message = str(exc).strip() or (
+                f"Erreur inattendue pendant la synchronisation "
+                f"({type(exc).__name__})."
+            )
             job.finished_at = timezone.now()
             job.save(update_fields=[
                 "status", "progress_message", "error_message", "finished_at", "updated_at",
