@@ -17,6 +17,9 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          # packages/ contains git submodules (connectors and collectors)
+          submodules: recursive
 
       - name: Install uv
         uses: astral-sh/setup-uv@v5
