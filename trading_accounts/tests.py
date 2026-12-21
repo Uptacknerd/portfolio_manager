@@ -2868,6 +2868,103 @@ class BrokerLoginServiceTests(TestCase):
         self.assertFalse(self.account.has_valid_session)
 
 
+class BourseDirectChallengeCookieTests(TransactionTestCase):
+    """2FA challenge cookies must only be re-injected for Bourse Direct.
+
+    The challenge state comes from an encrypted session, but the domain of
+    each cookie is still revalidated before re-injection (same rule as
+    ``boursedirect_api``'s ``_is_boursedirect_domain``) so a tampered or
+    corrupted state cannot plant cookies for foreign domains.
+    """
+
+    def setUp(self):
+        self.user = User.objects.create_user("bd-user", password="password")
+        self.account = TradingAccount.objects.create(
+            user=self.user,
+            name="Bourse Direct",
+            platform="BOURSE_DIRECT",
+            broker_username="trader@example.com",
+        )
+        self.account.broker_password = "fake-password"
+        self.account.save()
+
+    def make_client(self) -> MagicMock:
+        """Build a mocked Bourse Direct client (never contacts the broker)."""
+        client = MagicMock()
+        client.session = MagicMock()
+        client.session.cookies = MagicMock()
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=None)
+        client.login_with_2fa = AsyncMock(return_value={"success": True})
+        client.list_portfolios = AsyncMock(return_value=[])
+        return client
+
+    def challenge_state(self, domains: list[str]) -> dict:
+        """Challenge state with one cookie per requested domain."""
+        return {
+            "cookies": [
+                {
+                    "name": f"cookie-{index}",
+                    "value": f"value-{index}",
+                    "domain": domain,
+                    "path": "/",
+                }
+                for index, domain in enumerate(domains)
+            ]
+        }
+
+    def run_discovery(self, client: MagicMock, challenge_state: dict):
+        """Run the Bourse Direct discovery with a mocked client class."""
+        from .broker_service import discover_boursedirect_portfolios
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            return discover_boursedirect_portfolios(
+                self.account, challenge_state=challenge_state, code="123456"
+            )
+
+    def test_boursedirect_domain_cookies_are_reinjected(self):
+        client = self.make_client()
+
+        result = self.run_discovery(
+            client, self.challenge_state([".boursedirect.fr", "www.boursedirect.fr"])
+        )
+
+        self.assertTrue(result.success, result.error_message)
+        injected = {
+            call.kwargs["domain"] for call in client.session.cookies.set.call_args_list
+        }
+        self.assertEqual(injected, {".boursedirect.fr", "www.boursedirect.fr"})
+        client.login_with_2fa.assert_awaited_once()
+
+    def test_foreign_domain_cookies_are_not_reinjected(self):
+        client = self.make_client()
+
+        result = self.run_discovery(
+            client,
+            self.challenge_state([".boursedirect.fr", "evil.example.com"]),
+        )
+
+        self.assertTrue(result.success, result.error_message)
+        injected = {
+            call.kwargs["domain"] for call in client.session.cookies.set.call_args_list
+        }
+        self.assertEqual(injected, {".boursedirect.fr"})
+        names = {call.args[0] for call in client.session.cookies.set.call_args_list}
+        self.assertNotIn("cookie-1", names)
+
+    def test_challenge_with_only_foreign_cookies_fails_clearly(self):
+        client = self.make_client()
+
+        result = self.run_discovery(
+            client, self.challenge_state(["evil.example.com"])
+        )
+
+        self.assertFalse(result.success)
+        self.assertIn("boursedirect.fr", result.error_message)
+        client.session.cookies.set.assert_not_called()
+        client.login_with_2fa.assert_not_awaited()
+
+
 class EtoroIntegrationTests(TransactionTestCase):
     """eToro uses static API keys instead of a password login."""
 

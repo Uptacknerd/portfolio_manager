@@ -97,6 +97,20 @@ class PortfolioDiscoveryResult:
     error_message: str | None = None
 
 
+def _is_boursedirect_domain(domain: str | None) -> bool:
+    """Return True when *domain* belongs to the Bourse Direct site.
+
+    Mirrors ``boursedirect_api.sessions.SessionManagementMixin.
+    _is_boursedirect_domain`` (suffix match, leading dot tolerated). The
+    connector keeps its own private copy, so the check is duplicated here
+    to revalidate challenge-state cookies before re-injection.
+    """
+    if not domain:
+        return False
+    normalized = domain.lstrip(".").lower()
+    return normalized == "boursedirect.fr" or normalized.endswith(".boursedirect.fr")
+
+
 async def _async_discover_boursedirect_portfolios(
     account: TradingAccount,
     challenge_state: dict[str, Any] | None = None,
@@ -126,7 +140,24 @@ async def _async_discover_boursedirect_portfolios(
     try:
         async with client:
             if challenge_state:
-                for cookie in challenge_state.get("cookies", []):
+                # Revalidate each cookie's domain before re-injection: the
+                # challenge state is encrypted, but a cookie pointing at a
+                # foreign domain must never be planted in the client.
+                cookies = [
+                    cookie
+                    for cookie in challenge_state.get("cookies", [])
+                    if _is_boursedirect_domain(cookie.get("domain"))
+                ]
+                if not cookies:
+                    return PortfolioDiscoveryResult(
+                        success=False,
+                        error_message=(
+                            "Session Bourse Direct invalide : aucun cookie "
+                            "appartenant au domaine boursedirect.fr. "
+                            "Relancez la connexion."
+                        ),
+                    )
+                for cookie in cookies:
                     client.session.cookies.set(
                         cookie["name"],
                         cookie["value"],
