@@ -15,7 +15,7 @@ http://localhost:8000/login/
 # Key URLs
 http://localhost:8000/setup/               # First-launch setup wizard
 http://localhost:8000/dashboard/           # Dashboard
-http://localhost:8000/trading-accounts/    # Account management
+http://localhost:8000/broker-accounts/    # Account management
 ```
 
 ## 📋 Key Conventions

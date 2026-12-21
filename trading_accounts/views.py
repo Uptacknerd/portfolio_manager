@@ -19,8 +19,8 @@ from django.utils import timezone
 from cryptography.fernet import InvalidToken
 
 from .models import (
-    BrokerInstrument, TradingAccount, TradingPortfolio, TradingTransaction,
-    TradingAccountSyncJob, Position,
+    BrokerInstrument, CashMovementRecord, TradingAccount, TradingPortfolio,
+    TradingTransaction, TradingAccountSyncJob, Position,
 )
 from .encryption import decrypt_value, encrypt_value
 from .broker_service import (
@@ -404,6 +404,103 @@ class PortfolioTransactionsView(AllTransactionsView):
         context['portfolio'] = self.portfolio
         context['account'] = self.portfolio.account
         context['page_title'] = f"Transactions — {self.portfolio.name}"
+        return context
+
+
+class PortfolioCashMovementsView(LoginRequiredMixin, ListView):
+    """Historique des opérations de cash d'un portefeuille de l'utilisateur.
+
+    Les ``CashMovementRecord`` ne portent pas d'identifiant d'instrument.
+    Le connecteur Degiro documente que l'``id`` d'un mouvement de caisse
+    correspond à l'ID de la transaction correspondante dans l'endpoint
+    transactions ; on résout donc le nom d'instrument en cascade via
+    ``TradingTransaction.broker_transaction_id`` puis ``BrokerInstrument``
+    sur (platform, broker_instrument_id).
+    """
+
+    model = CashMovementRecord
+    template_name = 'trading_accounts/cash_movement_list.html'
+    context_object_name = 'cash_movements'
+    paginate_by = 50
+    login_url = 'login'
+
+    def get_queryset(self):
+        portfolio = get_object_or_404(
+            TradingPortfolio.objects.select_related('account'),
+            pk=self.kwargs['portfolio_pk'],
+            account__user=self.request.user,
+        )
+        self.portfolio = portfolio
+        queryset = CashMovementRecord.objects.filter(
+            portfolio=portfolio
+        ).select_related('portfolio', 'portfolio__account')
+        queryset = self.annotate_instrument(queryset)
+        queryset = self.filter_dates(queryset)
+        self.instrument_filter = self.request.GET.get('instrument', '').strip()[:100]
+        if self.instrument_filter:
+            # Le filtre "instrument" matche le nom d'instrument résolu via la
+            # transaction correspondante, avec repli sur la description du
+            # mouvement (utile quand aucun instrument n'est résolvable).
+            queryset = queryset.filter(
+                Q(instrument_name__icontains=self.instrument_filter)
+                | Q(description__icontains=self.instrument_filter)
+            )
+        return queryset
+
+    def annotate_instrument(self, queryset):
+        """Attacher le nom d'instrument résolu en cascade (LEFT JOIN logique).
+
+        Chaîne : CashMovementRecord.broker_movement_id →
+        TradingTransaction.broker_transaction_id (même portefeuille) →
+        BrokerInstrument sur (platform, broker_instrument_id).
+        L'annotation se fait en deux temps car les OuterRef d'une
+        sous-requête imbriquée se résolvent contre la requête intermédiaire.
+        """
+        transaction_sub = TradingTransaction.objects.filter(
+            portfolio=OuterRef('portfolio'),
+            broker_transaction_id=OuterRef('broker_movement_id'),
+        ).values('broker_instrument_id')[:1]
+        queryset = queryset.annotate(linked_instrument_id=Subquery(transaction_sub))
+        instrument = BrokerInstrument.objects.filter(
+            platform=OuterRef('portfolio__account__platform'),
+            broker_instrument_id=OuterRef('linked_instrument_id'),
+        )
+        return queryset.annotate(
+            instrument_name=Subquery(instrument.values('name')[:1]),
+        )
+
+    def filter_dates(self, queryset):
+        from datetime import date
+        self.date_from = self.request.GET.get('date_from', '').strip()
+        self.date_to = self.request.GET.get('date_to', '').strip()
+        self.date_error = ''
+        try:
+            if self.date_from:
+                date.fromisoformat(self.date_from)
+                queryset = queryset.filter(timestamp__date__gte=self.date_from)
+            if self.date_to:
+                date.fromisoformat(self.date_to)
+                queryset = queryset.filter(timestamp__date__lte=self.date_to)
+            if self.date_from and self.date_to and self.date_from > self.date_to:
+                self.date_error = 'La date de début doit précéder la date de fin.'
+                return queryset.none()
+        except ValueError:
+            self.date_error = 'Format de date invalide.'
+            return queryset.none()
+        return queryset
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context['portfolio'] = self.portfolio
+        context['account'] = self.portfolio.account
+        context['page_title'] = f"Opérations de cash — {self.portfolio.name}"
+        context['date_from'] = getattr(self, 'date_from', '')
+        context['date_to'] = getattr(self, 'date_to', '')
+        context['date_error'] = getattr(self, 'date_error', '')
+        context['instrument_filter'] = getattr(self, 'instrument_filter', '')
+        query = self.request.GET.copy()
+        query.pop('page', None)
+        context['pagination_query'] = query.urlencode()
         return context
 
 

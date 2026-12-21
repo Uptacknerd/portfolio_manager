@@ -11,6 +11,7 @@ from .views import (
     FullBrokerTransactionSyncView,
     AllTransactionsView,
     PortfolioTransactionsView,
+    PortfolioCashMovementsView,
     AccountTransactionsRedirectView,
     AllPositionsView,
     CurrencyChartsView,
@@ -32,12 +33,17 @@ urlpatterns = [
         name='portfolio_transactions'
     ),
     path(
+        'portfolios/<int:portfolio_pk>/cash/',
+        PortfolioCashMovementsView.as_view(),
+        name='portfolio_cash_movements'
+    ),
+    path(
         'trading-accounts/<int:account_pk>/transactions/',
         AccountTransactionsRedirectView.as_view(),
         name='account_transactions',
     ),
     path(
-        'trading-accounts/',
+        'broker-accounts/',
         TradingAccountListView.as_view(),
         name='account_list'
     ),

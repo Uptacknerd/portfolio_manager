@@ -77,7 +77,7 @@ Once the server is running, go to:
 - **Login page**: [http://localhost:8000/login/](http://localhost:8000/login/)
 - **Admin panel**: [http://localhost:8000/admin/](http://localhost:8000/admin/)
 - **Dashboard**: [http://localhost:8000/dashboard/](http://localhost:8000/dashboard/)
-- **Trading accounts management**: [http://localhost:8000/trading-accounts/](http://localhost:8000/trading-accounts/)
+- **Trading accounts management**: [http://localhost:8000/broker-accounts/](http://localhost:8000/broker-accounts/)
 
 ### Encryption master key (key file)
 

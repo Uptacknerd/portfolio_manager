@@ -4,7 +4,7 @@
 
 The trading account management application lets users configure their accounts with various brokers (Degiro, eToro, Bourse Direct, etc.), synchronize their positions, transactions and cash movements, and view their data locally.
 
-**URL**: `/trading-accounts/`
+**URL**: `/broker-accounts/`
 
 ## 🎯 Features
 
@@ -13,7 +13,7 @@ The trading account management application lets users configure their accounts w
 - Displays: Name, Platform, Status (Active/Inactive), Creation date
 - Responsive table with actions
 
-**URL**: `/trading-accounts/`
+**URL**: `/broker-accounts/`
 
 ### 2. **Create a new account** (CREATE)
 - Simple form with 3 fields:
@@ -94,6 +94,19 @@ advance even when a step is slow.
   syncs.
 - The transaction pages display the **instrument name** (with fallback to
   the broker identifier) and the market.
+- **Cash movement history** (`/portfolios/<id>/cash/`,
+  `PortfolioCashMovementsView`): per-portfolio page listing every stored
+  `CashMovementRecord` (date, category, description, signed amount with
+  currency, and base-currency amount when available), ordered by most
+  recent first and paginated at 50 rows. Cash movements carry no
+  instrument field: the instrument name is resolved in cascade via
+  `TradingTransaction.broker_transaction_id == CashMovementRecord.broker_movement_id`
+  (the Degiro connector documents that a cash movement id matches the
+  corresponding transaction id) then `BrokerInstrument` on
+  (platform, broker_instrument_id). Filters: free-text `instrument`
+  (matches the resolved instrument name, falling back to the movement
+  description) and `date_from`/`date_to` on the movement date. A "Cash"
+  button next to "Transactions" on the account list links to the page.
 
 ## 🔧 Technical Architecture
 
@@ -221,7 +234,7 @@ uv run --with pytest --with pytest-asyncio python -m pytest \
 
 | Route | Description |
 |-------|-------------|
-| `/trading-accounts/` | Account list |
+| `/broker-accounts/` | Account list |
 | `/trading-accounts/create/` | Create an account |
 | `/trading-accounts/<id>/manage/` | Single management page (edit, credentials, connection test, discovery, sync) |
 | `/trading-accounts/<id>/delete/` | Delete an account |
@@ -233,6 +246,7 @@ uv run --with pytest --with pytest-asyncio python -m pytest \
 | `/transactions/` | Transaction list |
 | `/trading-accounts/<id>/transactions/` | Account transactions (redirects to its portfolio) |
 | `/portfolios/<id>/transactions/` | Portfolio transactions |
+| `/portfolios/<id>/cash/` | Portfolio cash movement history |
 | `/charts/` | Currency trend charts |
 
 ## 📚 Related documentation
