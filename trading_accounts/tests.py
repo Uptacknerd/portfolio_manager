@@ -665,6 +665,234 @@ class TransactionHistoryViewsTests(TestCase):
         self.assertEqual(len(by_id.context["transactions"]), 1)
 
 
+@modify_settings(MIDDLEWARE={"remove": "accounts.middleware.SetupWizardMiddleware"})
+class PortfolioCashMovementsViewTests(TestCase):
+    """Tests for the per-portfolio cash movement history page."""
+
+    def setUp(self):
+        self.user = User.objects.create_user("cash-user", password="password")
+        self.other_user = User.objects.create_user("cash-other", password="password")
+        self.account = TradingAccount.objects.create(
+            user=self.user,
+            name="Cash account",
+            platform="DEGIRO",
+        )
+        self.portfolio = TradingPortfolio.objects.create(
+            account=self.account, broker_portfolio_id="123", name="Compte 123"
+        )
+        self.other_account = TradingAccount.objects.create(
+            user=self.other_user,
+            name="Other account",
+            platform="DEGIRO",
+        )
+        self.other_portfolio = TradingPortfolio.objects.create(
+            account=self.other_account, broker_portfolio_id="789", name="Compte 789"
+        )
+        self.client.force_login(self.user)
+
+    def make_movement(self, portfolio, broker_id, **overrides):
+        defaults = {
+            "timestamp": timezone.now(),
+            "kind": CashMovementRecord.Kind.DIVIDEND,
+            "description": f"Dividend from broker {broker_id}",
+            "currency": "EUR",
+            "amount": Decimal("12.34"),
+        }
+        defaults.update(overrides)
+        return CashMovementRecord.objects.create(
+            portfolio=portfolio, broker_movement_id=broker_id, **defaults
+        )
+
+    def test_cash_page_lists_movements_with_kind_and_amount(self):
+        self.make_movement(
+            self.portfolio,
+            "cash-1",
+            kind=CashMovementRecord.Kind.DIVIDEND,
+            amount=Decimal("12.34"),
+        )
+        self.make_movement(
+            self.portfolio,
+            "cash-2",
+            kind=CashMovementRecord.Kind.CASHOUT,
+            amount=Decimal("-500"),
+        )
+
+        response = self.client.get(
+            reverse("trading_accounts:portfolio_cash_movements", args=[self.portfolio.pk])
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, "trading_accounts/cash_movement_list.html")
+        self.assertContains(response, "Dividende")
+        self.assertContains(response, "12,34000000")
+        self.assertContains(response, "Cash-out")
+        self.assertContains(response, "-500,00000000")
+
+    def test_cash_page_is_scoped_to_the_portfolio(self):
+        self.make_movement(self.portfolio, "cash-own")
+        self.make_movement(self.other_portfolio, "cash-private")
+
+        response = self.client.get(
+            reverse("trading_accounts:portfolio_cash_movements", args=[self.portfolio.pk])
+        )
+
+        self.assertContains(response, "cash-own")
+        self.assertNotContains(response, "cash-private")
+
+    def test_cash_page_returns_404_for_another_users_portfolio(self):
+        response = self.client.get(
+            reverse(
+                "trading_accounts:portfolio_cash_movements",
+                args=[self.other_portfolio.pk],
+            )
+        )
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_cash_page_requires_login(self):
+        self.client.logout()
+
+        response = self.client.get(
+            reverse("trading_accounts:portfolio_cash_movements", args=[self.portfolio.pk])
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertIn(reverse("login"), response.url)
+
+    def test_instrument_name_resolved_via_matching_transaction(self):
+        BrokerInstrument.objects.create(
+            platform="DEGIRO",
+            broker_instrument_id="instrument-1",
+            name="FormFactor Inc",
+        )
+        TradingTransaction.objects.create(
+            portfolio=self.portfolio,
+            timestamp=timezone.now(),
+            broker_transaction_id="tx-42",
+            broker_instrument_id="instrument-1",
+            side=TradingTransaction.Side.BUY,
+            quantity=Decimal("1"),
+            price=Decimal("10"),
+            currency="EUR",
+        )
+        self.make_movement(
+            self.portfolio, "tx-42", description="Dividend FormFactor"
+        )
+
+        response = self.client.get(
+            reverse("trading_accounts:portfolio_cash_movements", args=[self.portfolio.pk])
+        )
+
+        self.assertContains(response, "FormFactor Inc")
+
+    def test_instrument_name_absent_when_no_matching_transaction(self):
+        self.make_movement(self.portfolio, "cash-lonely", description="Deposit")
+
+        response = self.client.get(
+            reverse("trading_accounts:portfolio_cash_movements", args=[self.portfolio.pk])
+        )
+
+        self.assertNotContains(response, "FormFactor Inc")
+
+    def test_instrument_filter_matches_resolved_name(self):
+        BrokerInstrument.objects.create(
+            platform="DEGIRO",
+            broker_instrument_id="instrument-1",
+            name="FormFactor Inc",
+        )
+        TradingTransaction.objects.create(
+            portfolio=self.portfolio,
+            timestamp=timezone.now(),
+            broker_transaction_id="tx-42",
+            broker_instrument_id="instrument-1",
+            side=TradingTransaction.Side.BUY,
+            quantity=Decimal("1"),
+            price=Decimal("10"),
+            currency="EUR",
+        )
+        self.make_movement(
+            self.portfolio, "tx-42", description="Dividend FormFactor"
+        )
+        self.make_movement(self.portfolio, "cash-other", description="Deposit")
+
+        response = self.client.get(
+            reverse("trading_accounts:portfolio_cash_movements", args=[self.portfolio.pk]),
+            {"instrument": "formfactor"},
+        )
+
+        self.assertEqual(len(response.context["cash_movements"]), 1)
+        self.assertEqual(response.context["cash_movements"][0].broker_movement_id, "tx-42")
+
+    def test_instrument_filter_falls_back_to_description(self):
+        self.make_movement(self.portfolio, "cash-a", description="Interest paid")
+        self.make_movement(self.portfolio, "cash-b", description="Deposit")
+
+        response = self.client.get(
+            reverse("trading_accounts:portfolio_cash_movements", args=[self.portfolio.pk]),
+            {"instrument": "interest"},
+        )
+
+        self.assertEqual(len(response.context["cash_movements"]), 1)
+        self.assertEqual(response.context["cash_movements"][0].broker_movement_id, "cash-a")
+
+    def test_date_filters_restrict_the_list(self):
+        self.make_movement(
+            self.portfolio,
+            "cash-old",
+            timestamp=timezone.now() - timedelta(days=400),
+        )
+        self.make_movement(self.portfolio, "cash-new")
+
+        response = self.client.get(
+            reverse("trading_accounts:portfolio_cash_movements", args=[self.portfolio.pk]),
+            {"date_from": date.today().isoformat()},
+        )
+
+        self.assertEqual(len(response.context["cash_movements"]), 1)
+        self.assertEqual(response.context["cash_movements"][0].broker_movement_id, "cash-new")
+
+        response = self.client.get(
+            reverse("trading_accounts:portfolio_cash_movements", args=[self.portfolio.pk]),
+            {"date_to": (date.today() - timedelta(days=1)).isoformat()},
+        )
+        self.assertEqual(len(response.context["cash_movements"]), 1)
+        self.assertEqual(response.context["cash_movements"][0].broker_movement_id, "cash-old")
+
+    def test_invalid_date_shows_error_and_empty_list(self):
+        self.make_movement(self.portfolio, "cash-1")
+
+        response = self.client.get(
+            reverse("trading_accounts:portfolio_cash_movements", args=[self.portfolio.pk]),
+            {"date_from": "not-a-date"},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Format de date invalide.")
+        self.assertEqual(len(response.context["cash_movements"]), 0)
+
+    def test_cash_page_paginates_at_fifty_rows(self):
+        for index in range(51):
+            self.make_movement(self.portfolio, f"cash-page-{index}")
+
+        response = self.client.get(
+            reverse("trading_accounts:portfolio_cash_movements", args=[self.portfolio.pk])
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["paginator"].per_page, 50)
+        self.assertEqual(len(response.context["cash_movements"]), 50)
+        self.assertTrue(response.context["is_paginated"])
+
+    def test_account_list_links_to_cash_page(self):
+        response = self.client.get(reverse("trading_accounts:account_list"))
+
+        self.assertContains(
+            response,
+            reverse("trading_accounts:portfolio_cash_movements", args=[self.portfolio.pk]),
+        )
+        self.assertContains(response, "Cash")
+
+
 class TradingAccountAdminTests(TestCase):
     def setUp(self):
         self.site = admin.AdminSite()

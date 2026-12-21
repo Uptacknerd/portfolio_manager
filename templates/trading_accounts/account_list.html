@@ -114,6 +114,7 @@
                                 <td colspan="4">↳ {{ portfolio.name }}{% if portfolio.account_type %} · {{ portfolio.account_type }}{% endif %}{% if portfolio.broker_portfolio_id %} · {{ portfolio.broker_portfolio_id }}{% endif %}</td>
                                 <td colspan="2">
                                     <a href="{% url 'trading_accounts:portfolio_transactions' portfolio.pk %}" class="btn-small btn-edit">Transactions</a>
+                                    <a href="{% url 'trading_accounts:portfolio_cash_movements' portfolio.pk %}" class="btn-small btn-edit">Cash</a>
                                 </td>
                             </tr>
                         {% endfor %}
