@@ -240,3 +240,19 @@ movement classification and the sync worker.
 - Command: `uv run python manage.py test`
 
 The detailed report is documented in `TESTS_REPORT.md`.
+
+## Test suite update — 2026-12-21
+
+New feature: per-portfolio cash movement history page
+(`/portfolios/<id>/cash/`, `PortfolioCashMovementsView`).
+
+- 12 new tests in `trading_accounts.tests.PortfolioCashMovementsViewTests`
+  covering access control (200 for the owner, 404 for another user's
+  portfolio, login redirect), portfolio scoping, category/amount
+  rendering, instrument name resolution via the matching transaction
+  (`broker_transaction_id == broker_movement_id`), the instrument filter
+  (resolved name with description fallback), `date_from`/`date_to`
+  filters, invalid-date error handling, pagination at 50 rows, and the
+  "Cash" button on the account list.
+- Command: `.venv/bin/python manage.py test trading_accounts`
+- Result: 160 tests pass.
