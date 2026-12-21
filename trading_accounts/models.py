@@ -407,7 +407,7 @@ class TradingAccountSyncJob(models.Model):
     )
     error_message = models.TextField(blank=True)
     auth_error = models.TextField(blank=True)
-    origin_url = models.CharField(max_length=2048, default='/trading-accounts/')
+    origin_url = models.CharField(max_length=2048, default='/broker-accounts/')
     positions_synced = models.PositiveIntegerField(null=True, blank=True)
     transactions_synced = models.PositiveIntegerField(null=True, blank=True)
     challenge_method = models.CharField(max_length=32, blank=True)

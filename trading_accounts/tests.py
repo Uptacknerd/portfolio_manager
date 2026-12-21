@@ -370,6 +370,13 @@ class TradingAccountViewsTests(TestCase):
         )
         self.client.force_login(self.user)
 
+    def test_account_list_served_on_broker_accounts_url_with_new_title(self):
+        response = self.client.get("/broker-accounts/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Comptes de courtiers")
+        self.assertContains(response, self.account.name)
+
     def test_account_list_requires_login(self):
         self.client.logout()
 

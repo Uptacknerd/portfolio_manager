@@ -4,7 +4,7 @@
 
 The trading account management application lets users configure their accounts with various brokers (Degiro, eToro, Bourse Direct, etc.), synchronize their positions, transactions and cash movements, and view their data locally.
 
-**URL**: `/trading-accounts/`
+**URL**: `/broker-accounts/`
 
 ## 🎯 Features
 
@@ -13,7 +13,7 @@ The trading account management application lets users configure their accounts w
 - Displays: Name, Platform, Status (Active/Inactive), Creation date
 - Responsive table with actions
 
-**URL**: `/trading-accounts/`
+**URL**: `/broker-accounts/`
 
 ### 2. **Create a new account** (CREATE)
 - Simple form with 3 fields:
@@ -221,7 +221,7 @@ uv run --with pytest --with pytest-asyncio python -m pytest \
 
 | Route | Description |
 |-------|-------------|
-| `/trading-accounts/` | Account list |
+| `/broker-accounts/` | Account list |
 | `/trading-accounts/create/` | Create an account |
 | `/trading-accounts/<id>/manage/` | Single management page (edit, credentials, connection test, discovery, sync) |
 | `/trading-accounts/<id>/delete/` | Delete an account |
