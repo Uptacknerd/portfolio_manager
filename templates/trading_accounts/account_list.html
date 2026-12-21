@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Gestion des Comptes de Trading - Portfolio Manager{% endblock %}
+{% block title %}Comptes de courtiers - Portfolio Manager{% endblock %}
 
 {% block content %}
 <div class="navbar">
@@ -12,7 +12,7 @@
 
 <div class="dashboard">
     <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 30px;">
-        <h1>Comptes de Trading</h1>
+        <h1>Comptes de courtiers</h1>
         <div style="display: flex; gap: 10px; flex-wrap: wrap;">
             <a href="{% url 'trading_accounts:position_list' %}" class="btn-small btn-edit">
                 Positions actuelles

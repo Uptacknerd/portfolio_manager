@@ -38,7 +38,7 @@ urlpatterns = [
         name='account_transactions',
     ),
     path(
-        'trading-accounts/',
+        'broker-accounts/',
         TradingAccountListView.as_view(),
         name='account_list'
     ),
