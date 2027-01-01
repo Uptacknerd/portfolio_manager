@@ -139,7 +139,7 @@ def _run_sync_job(job_id: int) -> None:
         ])
     except TradingAccountSyncJob.DoesNotExist:
         return
-    except Exception as exc:  # noqa: BLE001 - persist worker failures for the UI
+    except Exception as exc:
         logger.exception("Trading account synchronization job %s failed", job_id)
         try:
             job = TradingAccountSyncJob.objects.get(pk=job_id)

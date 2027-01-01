@@ -3,12 +3,14 @@
 Script pour créer l'utilisateur admin/admin si celui-ci n'existe pas déjà.
 """
 import os
+
 import django
 
 os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'portfolio.settings')
 django.setup()
 
 from django.contrib.auth.models import User
+
 
 def setup_admin():
     """Crée l'utilisateur admin si celui-ci n'existe pas."""

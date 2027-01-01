@@ -19,7 +19,7 @@ def _pending_migrations() -> list[str]:
         executor = MigrationExecutor(connection)
         targets = executor.loader.graph.leaf_nodes()
         plan = executor.migration_plan(executor.loader.graph.forwards_plan(targets))
-    except Exception:
+    except Exception:  # noqa: BLE001 - setup must work when database is unavailable
         return []
     return [f"{app_label}.{name}" for app_label, name in (migration.name for migration, _ in plan)]
 
@@ -79,7 +79,7 @@ class SetupWizardView(View):
             # Toutes les migrations (dont auth et sessions) doivent être
             # appliquées : la session de l'étape suivante en dépend.
             call_command("migrate", interactive=False)
-        except Exception as exc:  # pragma: no cover - dépend de l'environnement
+        except Exception as exc:  # noqa: BLE001 - setup reports environment failures
             return self._render(
                 request,
                 1,

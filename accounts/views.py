@@ -1,7 +1,6 @@
-from django.views.generic import View
-from django.shortcuts import render, redirect
-from django.contrib.auth.views import LoginView, LogoutView
 from django.contrib.auth.decorators import login_required
+from django.contrib.auth.views import LoginView, LogoutView
+from django.shortcuts import render
 
 
 class CustomLoginView(LoginView):
