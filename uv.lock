@@ -43,6 +43,7 @@ dependencies = [
 requires-dist = [
     { name = "connectors-contract", editable = "packages/connectors/connector" },
     { name = "httpx", specifier = ">=0.27.0" },
+    { name = "keyring", marker = "extra == 'test'", specifier = ">=25.0" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=8.0" },
     { name = "pytest-asyncio", marker = "extra == 'test'", specifier = ">=0.24.0" },
     { name = "websockets", specifier = ">=14.0" },
