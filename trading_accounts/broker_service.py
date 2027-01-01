@@ -7,44 +7,43 @@ service wrappers after the network requests finish.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
-import asyncio
-import base64
 import re
 from dataclasses import dataclass
-from decimal import Decimal
 from datetime import date, timedelta
+from decimal import Decimal
 from typing import Any
 
-from django.utils import timezone
-from django.utils.dateparse import parse_datetime
-from django.db import transaction
-from django.db.models import Max
-from cryptography.fernet import InvalidToken
 import httpx
-
+from cryptography.fernet import InvalidToken
 from degiro_api import DegiroClient
 from degiro_api.cash_classification import CashMovementKind, classify_cash_movement
 from degiro_api.exceptions import (
-    DegiroError,
-    BadCredentialsError,
-    TotpRequiredError,
-    SmsRequiredError,
-    InAppTotpRequiredError,
-    CaptchaRequiredError,
     AccountBlockedError,
+    BadCredentialsError,
+    CaptchaRequiredError,
+    DegiroError,
+    InAppTotpRequiredError,
     SessionExpiredError,
+    SmsRequiredError,
+    TotpRequiredError,
 )
 from degiro_api.models import Session
+from django.db import transaction
+from django.db.models import Max
+from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 
 from setup_platforms import SupportedPlatform
+
 from .models import (
     BrokerInstrument,
     CashMovementRecord,
+    Position,
     TradingAccount,
     TradingPortfolio,
-    Position,
     TradingTransaction,
 )
 
@@ -195,7 +194,7 @@ async def _async_discover_boursedirect_portfolios(
             ),
             error_message=str(exc),
         )
-    except Exception as exc:  # noqa: BLE001 - broker/network failures are shown in UI
+    except Exception as exc:
         logger.exception("Bourse Direct portfolio discovery failed")
         return PortfolioDiscoveryResult(success=False, error_message=str(exc))
 
@@ -389,7 +388,7 @@ def discover_etoro_portfolios(account: TradingAccount) -> PortfolioDiscoveryResu
         )
     try:
         portfolios = asyncio.run(_async_discover_etoro_portfolios(account))
-    except Exception as exc:  # noqa: BLE001 - broker/network failures are shown in UI
+    except Exception as exc:
         logger.exception("eToro portfolio discovery failed")
         return PortfolioDiscoveryResult(success=False, error_message=f"Erreur eToro: {exc}")
     return PortfolioDiscoveryResult(success=True, portfolios=portfolios)
@@ -857,7 +856,7 @@ def sync_positions(
             login_result=positions,
         )
 
-    positions, cash_balances, cash_as_of, exchanges = positions
+    positions, cash_balances, _cash_as_of, exchanges = positions
     if progress_callback:
         progress_callback("positions", 100, len(positions), len(positions))
     synced_count = _persist_positions(portfolio, positions)
@@ -1025,7 +1024,7 @@ def _sync_etoro_positions(
         positions, cash = asyncio.run(
             _async_fetch_etoro_data(account, portfolio.broker_portfolio_id)
         )
-    except Exception as exc:  # noqa: BLE001 - broker/network failures are shown in UI
+    except Exception as exc:
         logger.exception("eToro sync error")
         return SyncResult(success=False, error_message=f"Erreur eToro: {exc}")
 
@@ -1127,7 +1126,7 @@ def _sync_etoro_transactions(
                 account, portfolio.broker_portfolio_id, from_date, to_date
             )
         )
-    except Exception as exc:  # noqa: BLE001 - broker/network failures are shown in UI
+    except Exception as exc:
         logger.exception("eToro transaction sync error")
         return TransactionSyncResult(success=False, error_message=f"Erreur eToro: {exc}")
 
@@ -1155,22 +1154,22 @@ def _persist_etoro_transactions(
     synced_count = 0
     total = len(transactions)
     last_percent = -1
-    for index, transaction in enumerate(transactions, start=1):
-        timestamp = parse_datetime(transaction.date)
+    for index, transaction_item in enumerate(transactions, start=1):
+        timestamp = parse_datetime(transaction_item.date)
         if timestamp is None:
             continue
         if timezone.is_naive(timestamp):
             timestamp = timezone.make_aware(timestamp)
         side = (
             TradingTransaction.Side.BUY
-            if transaction.side == TradeSide.BUY
+            if transaction_item.side == TradeSide.BUY
             else TradingTransaction.Side.SELL
-            if transaction.side == TradeSide.SELL
+            if transaction_item.side == TradeSide.SELL
             else TradingTransaction.Side.OTHER
         )
         defaults = {
             "timestamp": timestamp,
-            "broker_instrument_id": str(transaction.instrument_id or ""),
+            "broker_instrument_id": str(transaction_item.instrument_id or ""),
             "side": side,
             "kind": (
                 TradingTransaction.Kind.BUY
@@ -1180,23 +1179,23 @@ def _persist_etoro_transactions(
                 else TradingTransaction.Kind.OTHER
             ),
             "quantity": (
-                Decimal(str(abs(transaction.quantity)))
-                if transaction.quantity is not None else Decimal("0")
+                Decimal(str(abs(transaction_item.quantity)))
+                if transaction_item.quantity is not None else Decimal(0)
             ),
             "price": (
-                Decimal(str(transaction.price))
-                if transaction.price is not None else Decimal("0")
+                Decimal(str(transaction_item.price))
+                if transaction_item.price is not None else Decimal(0)
             ),
-            "currency": transaction.currency or "USD",
+            "currency": transaction_item.currency or "USD",
             "broker_transaction_fee": (
-                Decimal(str(transaction.fees)) if transaction.fees is not None else None
+                Decimal(str(transaction_item.fees)) if transaction_item.fees is not None else None
             ),
-            "broker_transaction_fee_currency": transaction.currency or "USD",
+            "broker_transaction_fee_currency": transaction_item.currency or "USD",
         }
-        if transaction.id:
+        if transaction_item.id:
             TradingTransaction.objects.update_or_create(
                 portfolio=portfolio,
-                broker_transaction_id=str(transaction.id),
+                broker_transaction_id=str(transaction_item.id),
                 defaults=defaults,
             )
         else:
@@ -1258,8 +1257,8 @@ def _persist_transactions(
     # SQLite serializes writers: committing in bounded batches keeps write
     # locks short so the UI polling job status never hits "database is locked".
     batch: list[tuple[Any, Any]] = []
-    for transaction_index, (timestamp, transaction) in enumerate(dated_transactions, start=1):
-        batch.append((timestamp, transaction))
+    for transaction_index, (timestamp, transaction_item) in enumerate(dated_transactions, start=1):
+        batch.append((timestamp, transaction_item))
         if len(batch) >= _PERSIST_BATCH_SIZE:
             synced_count += _commit_transaction_batch(portfolio, batch, base_currency)
             batch = []

@@ -1,10 +1,12 @@
-from django.db import models
+# ruff: noqa: RUF012
 from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError
+from django.db import models
 from django.utils import timezone
 
-from .encryption import encrypt_value, decrypt_value, is_encrypted
 from setup_platforms import SupportedPlatform
+
+from .encryption import decrypt_value, encrypt_value, is_encrypted
 
 
 class TradingAccount(models.Model):

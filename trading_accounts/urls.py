@@ -1,19 +1,20 @@
 from django.urls import path
+
 from .views import (
-    TradingAccountListView,
-    TradingAccountCreateView,
-    TradingAccountDeleteView,
-    BrokerAccountManageView,
-    SyncJobProgressView,
-    SyncJobStatusView,
-    SyncJobHistoryView,
-    BrokerTransactionSyncView,
-    FullBrokerTransactionSyncView,
-    AllTransactionsView,
-    PortfolioTransactionsView,
     AccountTransactionsRedirectView,
     AllPositionsView,
+    AllTransactionsView,
+    BrokerAccountManageView,
+    BrokerTransactionSyncView,
     CurrencyChartsView,
+    FullBrokerTransactionSyncView,
+    PortfolioTransactionsView,
+    SyncJobHistoryView,
+    SyncJobProgressView,
+    SyncJobStatusView,
+    TradingAccountCreateView,
+    TradingAccountDeleteView,
+    TradingAccountListView,
 )
 
 app_name = 'trading_accounts'

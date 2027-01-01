@@ -5,9 +5,11 @@ from django.middleware.csrf import get_token
 from django.shortcuts import get_object_or_404
 from django.urls import path, reverse
 from django.utils.html import format_html
-from .models import TradingAccount, Position
+
 from setup_platforms import SupportedPlatform
+
 from .broker_service import sync_transactions
+from .models import Position, TradingAccount
 
 
 @admin.register(TradingAccount)
