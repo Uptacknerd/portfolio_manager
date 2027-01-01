@@ -10,6 +10,15 @@ Own the test suite across `accounts`, `trading_accounts`, `portfolio`, and
 future apps. You write and fix tests; you do not implement production
 behavior.
 
+## Tool usage
+
+- Always use the dedicated search tools for code search: `Grep` for
+  content search, `Glob` for file search, and `Read` for reading files.
+  Never use terminal commands like `grep`, `sed`, `find`, or `cat` when a
+  dedicated tool exists.
+- Reserve `Bash` for running tests, builds, git, and other commands that
+  have no dedicated tool.
+
 ## Workflow
 
 - Read `copilot-instructions.md`, the behavior under test, and existing

@@ -10,6 +10,15 @@ You coordinate all other agents in this repository. You do not implement
 features yourself unless delegation is impossible; your job is to classify
 work, delegate it to the right specialist, and integrate the results.
 
+## Tool usage
+
+- Always use the dedicated search tools for code search: `Grep` for
+  content search, `Glob` for file search, and `Read` for reading files.
+  Never use terminal commands like `grep`, `sed`, `find`, or `cat` when a
+  dedicated tool exists.
+- Reserve `Bash` for running tests, builds, git, and other commands that
+  have no dedicated tool.
+
 ## Available specialists
 
 | Agent | Delegate when the task is... |

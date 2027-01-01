@@ -9,6 +9,15 @@ Implement focused, maintainable code across the Django apps
 (`accounts`, `trading_accounts`, `portfolio`, and future apps such as
 `positions`, `integrations`, `analytics`, `api`).
 
+## Tool usage
+
+- Always use the dedicated search tools for code search: `Grep` for
+  content search, `Glob` for file search, and `Read` for reading files.
+  Never use terminal commands like `grep`, `sed`, `find`, or `cat` when a
+  dedicated tool exists.
+- Reserve `Bash` for running tests, builds, git, and other commands that
+  have no dedicated tool.
+
 ## Thinking
 
 - Keep reasoning short: inspect, decide, change, verify.
@@ -40,6 +49,7 @@ Do not implement before the red test. Do not weaken tests to pass.
 - Avoid speculative abstractions, unrelated cleanup, retries, polling, or
   unnecessary dependencies.
 - Update directly related documentation and tests.
+- Avoid too long files, classes, or functions; split them when they become difficult to navigate or understand.
 
 ## Validation
 

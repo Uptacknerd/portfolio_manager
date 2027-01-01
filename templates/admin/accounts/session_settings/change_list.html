@@ -1,0 +1,34 @@
+{% extends "admin/base_site.html" %}
+{% load i18n %}
+
+{% block breadcrumbs %}
+<div class="breadcrumbs">
+  <a href="{% url 'admin:index' %}">{% translate 'Home' %}</a>
+  &rsaquo; {{ title }}
+</div>
+{% endblock %}
+
+{% block content %}
+<div id="content-main">
+  <div class="module">
+    <table>
+      <caption>{{ title }}</caption>
+      <tbody>
+        <tr>
+          <th scope="row">{% translate "Durée d'inactivité" %}</th>
+          <td>{{ session_timeout_minutes }} minutes</td>
+        </tr>
+        <tr>
+          <th scope="row">{% translate "Durée en secondes" %}</th>
+          <td>{{ session_timeout_seconds }}</td>
+        </tr>
+        <tr>
+          <th scope="row">{% translate "Configuration" %}</th>
+          <td>{% translate "Valeur fixe définie sur le serveur (portfolio/settings.py)" %}</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p>{% translate "Cette valeur ne peut pas être modifiée depuis l'interface d'administration." %}</p>
+</div>
+{% endblock %}

@@ -9,7 +9,17 @@ from concurrent.futures import ThreadPoolExecutor
 from django.db import close_old_connections
 from django.utils import timezone
 
-from .broker_service import sync_positions, sync_transactions
+from setup_platforms import SupportedPlatform
+
+from .broker_service import (
+    OrderSyncResult,
+    SyncResult,
+    TransactionSyncResult,
+    sync_boursedirect_cash,
+    sync_orders,
+    sync_positions,
+    sync_transactions,
+)
 from .models import TradingAccountSyncJob
 
 logger = logging.getLogger(__name__)
@@ -18,10 +28,12 @@ _EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="trading-sync")
 # Libellés affichés pour chaque étape signalée par la couche service.
 _STAGE_MESSAGES = {
     "positions": "Récupération des positions",
-    "download": "Téléchargement des données du broker",
+    "download": "Téléchargement des ordres et transactions du broker",
     "transactions": "Transactions traitées",
     "cash_movements": "Mouvements de cash traités",
     "instruments": "Instruments mis à jour",
+    "orders": "Ordres traités",
+    "cash": "Cash mis à jour",
 }
 
 
@@ -69,15 +81,48 @@ def _run_sync_job(job_id: int) -> None:
             "status", "stage", "progress_message", "error_message", "updated_at",
         ])
 
+        # A job resumed after a Bourse Direct validation challenge carries the
+        # challenge state, the submitted code and the method on the job itself:
+        # forward them to the BD sync functions so the code reaches the
+        # validate-totp endpoint. Degiro resumes through login_to_broker in the
+        # view instead, so its sync calls stay unchanged.
+        challenge_kwargs: dict = {}
+        resumed_from_challenge = False
+        if job.account.platform == SupportedPlatform.BOURSE_DIRECT.code:
+            try:
+                challenge_state = json.loads(job.challenge_state)
+            except (ValueError, TypeError):
+                challenge_state = None
+            if isinstance(challenge_state, dict) and challenge_state:
+                challenge_kwargs = {
+                    "challenge_state": challenge_state,
+                    "code": job.pending_auth_code or "",
+                    "method": job.challenge_method or "totp",
+                }
+                resumed_from_challenge = True
+
         if job.kind == TradingAccountSyncJob.Kind.POSITIONS:
             job.stage = TradingAccountSyncJob.Stage.POSITIONS
             job.progress_message = "Récupération des positions…"
             job.save(update_fields=["stage", "progress_message", "updated_at"])
             result = sync_positions(
-                job.account, progress_callback=_make_progress_reporter(job)
+                job.account,
+                progress_callback=_make_progress_reporter(job),
+                **challenge_kwargs,
             )
             count_field = "positions_synced"
             result_count = result.positions_synced
+        elif job.kind == TradingAccountSyncJob.Kind.ORDER:
+            job.stage = TradingAccountSyncJob.Stage.DOWNLOAD
+            job.progress_message = "Récupération des ordres en cours…"
+            job.save(update_fields=["stage", "progress_message", "updated_at"])
+            result = sync_orders(
+                job.account,
+                progress_callback=_make_progress_reporter(job),
+                **challenge_kwargs,
+            )
+            count_field = "orders_synced"
+            result_count = result.orders_synced
         else:
             # A full or incremental account sync must refresh the live portfolio
             # first, then bring the ledger up to that snapshot's date.
@@ -88,16 +133,57 @@ def _run_sync_job(job_id: int) -> None:
                 job.account,
                 sync_ledger=False,
                 progress_callback=_make_progress_reporter(job),
+                **challenge_kwargs,
             )
             if not portfolio_result.success:
                 result = portfolio_result
             else:
+                # Le code de validation est à usage unique : la reprise 2FA
+                # l'a consommé. Les appels suivants doivent reprendre via la
+                # session sauvegardée (persistée par la reprise réussie), pas
+                # retransmettre le même code (403 sur validate-totp).
+                challenge_kwargs = {}
                 result = sync_transactions(
                     job.account,
                     full_sync=(job.kind == TradingAccountSyncJob.Kind.TRANSACTIONS_FULL),
                     to_date=job.account.portfolio_snapshot_at.date(),
                     progress_callback=_make_progress_reporter(job),
+                    **challenge_kwargs,
                 )
+            if result.success and (
+                job.account.platform == SupportedPlatform.BOURSE_DIRECT.code
+            ):
+                # Bourse Direct has no dedicated orders/positions buttons: the
+                # transaction sync is the single entry point and must chain the
+                # remaining steps (open orders, then aggregate cash balance).
+                # Orders and cash are best-effort: a failure is logged and the
+                # job still succeeds, because transactions and positions — the
+                # correlated core data — are already persisted.
+                orders_result = sync_orders(
+                    job.account,
+                    progress_callback=_make_progress_reporter(job),
+                    **challenge_kwargs,
+                )
+                if orders_result.success:
+                    job.orders_synced = orders_result.orders_synced
+                    job.save(update_fields=["orders_synced", "updated_at"])
+                else:
+                    logger.warning(
+                        "Bourse Direct orders step failed for job %s: %s",
+                        job.pk,
+                        orders_result.error_message,
+                    )
+                cash_result = sync_boursedirect_cash(
+                    job.account,
+                    progress_callback=_make_progress_reporter(job),
+                    **challenge_kwargs,
+                )
+                if not cash_result.success:
+                    logger.warning(
+                        "Bourse Direct cash step failed for job %s: %s",
+                        job.pk,
+                        cash_result.error_message,
+                    )
             count_field = "transactions_synced"
             result_count = getattr(result, "transactions_synced", 0)
 
@@ -122,6 +208,14 @@ def _run_sync_job(job_id: int) -> None:
             return
 
         if result.success:
+            # Le code de validation a été consommé : ne pas le laisser sur
+            # le job (jamais de code en clair en base après usage). Le défi
+            # est également consommé : sans clearing, une synchro suivante
+            # le retransmettrait aux fonctions BD au lieu d'une reprise
+            # propre via session restaurée ou nouvelle connexion.
+            if resumed_from_challenge:
+                job.pending_auth_code = ''
+                job.challenge_state = ''
             setattr(job, count_field, result_count)
             job.status = TradingAccountSyncJob.Status.SUCCEEDED
             job.stage = TradingAccountSyncJob.Stage.DONE
@@ -133,10 +227,13 @@ def _run_sync_job(job_id: int) -> None:
             job.progress_message = "La synchronisation a échoué."
             job.error_message = result.error_message or "Erreur inconnue pendant la synchronisation."
             job.finished_at = timezone.now()
-        job.save(update_fields=[
+        save_fields = [
             "status", "stage", "progress_message", "progress_percent", "error_message",
             count_field, "finished_at", "updated_at",
-        ])
+        ]
+        if resumed_from_challenge:
+            save_fields.extend(["_pending_auth_code", "_challenge_state"])
+        job.save(update_fields=save_fields)
     except TradingAccountSyncJob.DoesNotExist:
         return
     except Exception as exc:

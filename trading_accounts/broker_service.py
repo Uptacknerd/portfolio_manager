@@ -42,11 +42,13 @@ from setup_platforms import SupportedPlatform
 
 from .models import (
     BrokerInstrument,
+    BrokerOrder,
     CashMovementRecord,
     Position,
     TradingAccount,
     TradingPortfolio,
     TradingTransaction,
+    is_open_order_status,
 )
 
 logger = logging.getLogger(__name__)
@@ -85,6 +87,16 @@ class TransactionSyncResult:
     success: bool
     transactions_synced: int = 0
     error_message: str | None = None
+    login_result: LoginResult | None = None
+
+
+@dataclass
+class OrderSyncResult:
+    """Result of an open-order synchronization."""
+
+    success: bool
+    orders_synced: int = 0
+    error_message: str = ""
     login_result: LoginResult | None = None
 
 
@@ -922,6 +934,9 @@ def sync_positions(
     portfolio: TradingPortfolio | None = None,
     sync_ledger: bool = True,
     progress_callback=None,
+    challenge_state: dict[str, Any] | None = None,
+    code: str | None = None,
+    method: str = "totp",
 ) -> SyncResult:
     """Fetch broker records asynchronously and persist them synchronously."""
     portfolio = portfolio or account.portfolios.filter(is_active=True).first()
@@ -939,6 +954,15 @@ def sync_positions(
         return _sync_etoro_positions(
             account, portfolio, sync_ledger=sync_ledger,
             progress_callback=progress_callback,
+        )
+    if account.platform == SupportedPlatform.BOURSE_DIRECT.code:
+        return sync_boursedirect_positions(
+            account,
+            portfolio=portfolio,
+            progress_callback=progress_callback,
+            challenge_state=challenge_state,
+            code=code,
+            method=method,
         )
     try:
         if progress_callback:
@@ -999,11 +1023,15 @@ def sync_transactions(
     full_sync: bool,
     to_date: date | None = None,
     progress_callback=None,
+    challenge_state: dict[str, Any] | None = None,
+    code: str | None = None,
+    method: str = "totp",
 ) -> TransactionSyncResult:
     """Synchronize the full transaction history or the latest known period."""
     if account.platform not in (
         SupportedPlatform.DEGIRO.code,
         SupportedPlatform.ETORO.code,
+        SupportedPlatform.BOURSE_DIRECT.code,
     ):
         return TransactionSyncResult(
             success=False,
@@ -1025,6 +1053,17 @@ def sync_transactions(
         return TransactionSyncResult(success=False, error_message="Le portefeuille ne correspond pas au compte.")
     if account.platform == SupportedPlatform.ETORO.code:
         return _sync_etoro_transactions(account, portfolio, full_sync, to_date, progress_callback)
+    if account.platform == SupportedPlatform.BOURSE_DIRECT.code:
+        return _sync_boursedirect_transactions(
+            account,
+            portfolio,
+            full_sync,
+            to_date,
+            progress_callback,
+            challenge_state=challenge_state,
+            code=code,
+            method=method,
+        )
     if full_sync:
         from_date = date(1970, 1, 1)
     else:
@@ -1621,3 +1660,1248 @@ def _commit_instrument_batch(
             )
             synced_count += 1
     return synced_count
+
+
+def _parse_boursedirect_datetime(value: Any):
+    """Parse a Bourse Direct ISO date string into an aware datetime.
+
+    Args:
+        value: Raw date string from the connector, or None.
+
+    Returns:
+        An aware datetime, or None when the value is missing or unparseable.
+    """
+    if not value or not isinstance(value, str):
+        return None
+    parsed = parse_datetime(value)
+    if parsed is None:
+        return None
+    if timezone.is_naive(parsed):
+        return timezone.make_aware(parsed)
+    return parsed
+
+
+def _parse_degiro_datetime(value: Any):
+    """Parse a Degiro ISO date string into an aware datetime.
+
+    Degiro timestamps carry no offset: they are wall-clock times in the
+    user's timezone, so naive values are made aware in the active
+    timezone (``TIME_ZONE``) rather than UTC.
+
+    Args:
+        value: Raw date string from the connector, or None.
+
+    Returns:
+        An aware datetime, or None when the value is missing or unparseable.
+    """
+    if not value or not isinstance(value, str):
+        return None
+    parsed = parse_datetime(value)
+    if parsed is None:
+        return None
+    if timezone.is_naive(parsed):
+        return timezone.make_aware(parsed, timezone.get_current_timezone())
+    return parsed
+
+
+def _decimal_or_none(value: Any) -> Decimal | None:
+    """Convert a connector numeric value to Decimal, tolerating None."""
+    if value is None:
+        return None
+    try:
+        return Decimal(str(value))
+    except (ArithmeticError, ValueError):
+        return None
+
+
+def _persist_orders(portfolio: TradingPortfolio, orders: list[Any]) -> int:
+    """Upsert connector orders into BrokerOrder rows.
+
+    Args:
+        portfolio: Portfolio the orders belong to.
+        orders: Connector ``Order`` objects.
+
+    Returns:
+        Number of orders persisted.
+    """
+    synced = 0
+    with transaction.atomic():
+        for order in orders:
+            broker_order_id = str(getattr(order, "uuid", "") or "")
+            if not broker_order_id:
+                continue
+            side = (
+                BrokerOrder.Side.SELL
+                if str(getattr(order, "side", "")).lower() == "sell"
+                else BrokerOrder.Side.BUY
+            )
+            status = str(getattr(order, "status", "") or "")
+            BrokerOrder.objects.update_or_create(
+                portfolio=portfolio,
+                broker_order_id=broker_order_id,
+                defaults={
+                    "side": side,
+                    "order_type": str(getattr(order, "order_type", "") or ""),
+                    "status": status,
+                    "is_open": is_open_order_status(status),
+                    "instrument_name": str(
+                        getattr(order, "instrument_name", "") or ""
+                    )[:255],
+                    "isin": str(getattr(order, "isin", "") or "")[:20],
+                    "ticker": str(getattr(order, "ticker", "") or "")[:50],
+                    "currency": str(getattr(order, "currency", "") or "")[:10],
+                    "mic": str(getattr(order, "mic", "") or "")[:20],
+                    "quantity_asked": _decimal_or_none(
+                        getattr(order, "quantity_asked", None)
+                    ),
+                    "quantity_left": _decimal_or_none(
+                        getattr(order, "quantity_left", None)
+                    ),
+                    "quantity_traded": _decimal_or_none(
+                        getattr(order, "quantity_traded", None)
+                    ),
+                    "limit_price": _decimal_or_none(
+                        getattr(order, "limit_price", None)
+                    ),
+                    "stop_price": _decimal_or_none(
+                        getattr(order, "stop_price", None)
+                    ),
+                    "execution_price": _decimal_or_none(
+                        getattr(order, "execution_price", None)
+                    ),
+                    "settlement": str(getattr(order, "settlement", "") or "")[:10],
+                    "creation_date": _parse_boursedirect_datetime(
+                        getattr(order, "creation_date", None)
+                    ),
+                    "validity_date": _parse_boursedirect_datetime(
+                        getattr(order, "validity_date", None)
+                    ),
+                    "execution_date": _parse_boursedirect_datetime(
+                        getattr(order, "execution_date", None)
+                    ),
+                    "is_cancellable": bool(
+                        getattr(order, "is_cancellable", False)
+                    ),
+                },
+            )
+            synced += 1
+    return synced
+
+
+async def _async_fetch_boursedirect_transactions(
+    account: TradingAccount,
+    portfolio: TradingPortfolio,
+    from_date: date,
+    to_date: date,
+    *,
+    challenge_state: dict[str, Any] | None = None,
+    code: str | None = None,
+    method: str = "totp",
+) -> tuple[list[Any] | None, TransactionSyncResult]:
+    """Login to Bourse Direct and fetch the executions of one portfolio.
+
+    The connector filters orders client-side by trade date, so the window
+    is forwarded to ``list_transactions``.
+
+    Returns:
+        An ``(orders, result)`` tuple. ``orders`` is None when the fetch
+        failed; ``result`` then carries the error or the 2FA challenge.
+    """
+    from boursedirect_api import BourseDirectClient
+    from boursedirect_api.exceptions import BourseDirectError
+
+    client = BourseDirectClient()
+    authenticated = False
+    try:
+        async with client:
+            if not challenge_state and await _restore_boursedirect_session(client, account):
+                authenticated = True
+            elif challenge_state:
+                cookies = [
+                    cookie
+                    for cookie in challenge_state.get("cookies", [])
+                    if _is_boursedirect_domain(cookie.get("domain"))
+                ]
+                if not cookies:
+                    return None, TransactionSyncResult(
+                        success=False,
+                        error_message=(
+                            "Session Bourse Direct invalide : aucun cookie "
+                            "appartenant au domaine boursedirect.fr. "
+                            "Relancez la connexion."
+                        ),
+                    )
+                for cookie in cookies:
+                    client.session.cookies.set(
+                        cookie["name"],
+                        cookie["value"],
+                        domain=cookie.get("domain"),
+                        path=cookie.get("path", "/"),
+                    )
+                client._username = account.broker_username
+                client._two_factor_pending = True
+                await client.login_with_2fa(
+                    account.broker_username,
+                    account.broker_password,
+                    code or "",
+                    method=method,
+                )
+                authenticated = True
+            else:
+                response = await client.login(
+                    account.broker_username, account.broker_password
+                )
+                if response.get("two_factor_required"):
+                    active = await client.get_2fa_active_systems()
+                    methods = [
+                        str(item.get("type", "")).lower()
+                        for item in active.get("systems", [])
+                        if isinstance(item, dict) and item.get("enabled") is True
+                    ]
+                    selected_method = next(
+                        (
+                            candidate
+                            for candidate in ("totp", "sms", "email")
+                            if candidate in methods
+                        ),
+                        "totp",
+                    )
+                    cookies = [
+                        {
+                            "name": cookie.name,
+                            "value": cookie.value,
+                            "domain": cookie.domain,
+                            "path": cookie.path,
+                        }
+                        for cookie in client.session.cookies.jar
+                    ]
+                    return None, TransactionSyncResult(
+                        success=False,
+                        login_result=LoginResult(
+                            success=False,
+                            requires_2fa=True,
+                            two_factor_methods=[selected_method],
+                            error_message="Validation à deux facteurs requise.",
+                            challenge_state={"cookies": cookies},
+                        ),
+                    )
+                authenticated = True
+            await _persist_boursedirect_session(client, account)
+            orders = await client.list_transactions(
+                portfolio.broker_portfolio_id,
+                from_date=from_date,
+                to_date=to_date,
+            )
+            return orders, TransactionSyncResult(success=True)
+    except BourseDirectError as exc:
+        return None, TransactionSyncResult(
+            success=False,
+            login_result=(
+                LoginResult(
+                    success=False,
+                    requires_2fa=True,
+                    two_factor_methods=[method],
+                    error_message="Code de validation incorrect, veuillez réessayer.",
+                    challenge_state=challenge_state,
+                )
+                if challenge_state and not authenticated
+                else None
+            ),
+            error_message=(
+                "Code de validation incorrect, veuillez réessayer."
+                if challenge_state and not authenticated
+                else f"Erreur Bourse Direct : {exc}"
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001 - broker/network failures are shown in UI
+        logger.exception("Bourse Direct transaction sync failed")
+        return None, TransactionSyncResult(
+            success=False, error_message=f"Erreur Bourse Direct : {exc}"
+        )
+
+
+def _persist_boursedirect_transactions(
+    portfolio: TradingPortfolio,
+    orders: list[Any],
+    progress_callback=None,
+) -> int:
+    """Persist one TradingTransaction row per Bourse Direct execution.
+
+    Each order's ``trades`` list becomes one row keyed by
+    ``<order uuid>:<index>`` (stable across runs, deduped by the upsert).
+    Orders without trades are skipped. The instrument reference is upserted
+    on (platform, ISIN) with an order-uuid fallback.
+
+    Args:
+        portfolio: Portfolio the executions belong to.
+        orders: Connector ``Order`` objects with their ``trades``.
+        progress_callback: Optional ``(percent, processed, total)`` hook.
+
+    Returns:
+        Number of transactions persisted.
+    """
+    synced_count = 0
+    total = sum(len(getattr(order, "trades", None) or []) for order in orders)
+    last_percent = -1
+    with transaction.atomic():
+        for order in orders:
+            order_uuid = str(getattr(order, "uuid", "") or "")
+            if not order_uuid:
+                continue
+            side_text = str(getattr(order, "side", "") or "").lower()
+            side = (
+                TradingTransaction.Side.BUY
+                if side_text == "buy"
+                else TradingTransaction.Side.SELL
+                if side_text == "sell"
+                else TradingTransaction.Side.OTHER
+            )
+            kind = (
+                TradingTransaction.Kind.BUY
+                if side == TradingTransaction.Side.BUY
+                else TradingTransaction.Kind.SELL
+                if side == TradingTransaction.Side.SELL
+                else TradingTransaction.Kind.OTHER
+            )
+            currency = str(getattr(order, "currency", "") or "EUR")
+            broker_instrument_id = str(
+                getattr(order, "isin", "") or order_uuid
+            )[:100]
+            for index, trade in enumerate(getattr(order, "trades", None) or []):
+                timestamp = _parse_boursedirect_datetime(
+                    getattr(trade, "date", None)
+                )
+                if timestamp is None:
+                    continue
+                quantity = _decimal_or_none(getattr(trade, "quantity", None))
+                price = _decimal_or_none(getattr(trade, "price", None))
+                if quantity is None or price is None:
+                    continue
+                TradingTransaction.objects.update_or_create(
+                    portfolio=portfolio,
+                    broker_transaction_id=f"{order_uuid}:{index}",
+                    defaults={
+                        "timestamp": timestamp,
+                        "broker_instrument_id": broker_instrument_id,
+                        "side": side,
+                        "kind": kind,
+                        "quantity": quantity,
+                        "price": price,
+                        "currency": currency[:10],
+                    },
+                )
+                synced_count += 1
+                if progress_callback and total:
+                    percent = int(synced_count * 100 / total)
+                    if percent != last_percent or synced_count == total:
+                        progress_callback(percent, synced_count, total)
+                        last_percent = percent
+            _upsert_boursedirect_instrument(
+                portfolio.account.platform, order, broker_instrument_id
+            )
+    return synced_count
+
+
+def _upsert_boursedirect_instrument(
+    platform: str, order: Any, broker_instrument_id: str
+) -> None:
+    """Upsert the instrument reference row for one Bourse Direct order."""
+    BrokerInstrument.objects.update_or_create(
+        platform=platform,
+        broker_instrument_id=broker_instrument_id,
+        defaults={
+            "name": str(getattr(order, "instrument_name", "") or "")[:255],
+            "ticker": str(getattr(order, "ticker", "") or "")[:50],
+            "isin": str(getattr(order, "isin", "") or "")[:20],
+            "currency": str(getattr(order, "currency", "") or "")[:10],
+            "market_name": "",
+            "market_mic": str(getattr(order, "mic", "") or "")[:20],
+            "market_country": "",
+        },
+    )
+
+
+def _sync_boursedirect_transactions(
+    account: TradingAccount,
+    portfolio: TradingPortfolio,
+    full_sync: bool,
+    to_date: date | None,
+    progress_callback,
+    *,
+    challenge_state: dict[str, Any] | None = None,
+    code: str | None = None,
+    method: str = "totp",
+) -> TransactionSyncResult:
+    """Synchronize Bourse Direct executions for one portfolio.
+
+    Args:
+        account: Broker account whose credentials are used to authenticate.
+        portfolio: Portfolio to sync.
+        full_sync: Whether to fetch the whole history (epoch) or resume
+            from the latest known record.
+        to_date: Inclusive end of the window; defaults to today.
+        progress_callback: Optional ``(stage, percent, processed, total)`` hook.
+
+    Returns:
+        A :class:`TransactionSyncResult` describing the outcome.
+    """
+    if full_sync:
+        from_date = date(1970, 1, 1)
+    else:
+        # Incremental window: resume from the latest known record in either
+        # ledger (trades or cash movements), or from the epoch when empty.
+        latest_trade = TradingTransaction.objects.filter(
+            portfolio=portfolio
+        ).aggregate(latest=Max("timestamp"))["latest"]
+        latest_cash = CashMovementRecord.objects.filter(
+            portfolio=portfolio
+        ).aggregate(latest=Max("timestamp"))["latest"]
+        latest_date = max(
+            (stamp for stamp in (latest_trade, latest_cash) if stamp),
+            default=None,
+        )
+        from_date = latest_date.date() if latest_date else date(1970, 1, 1)
+    to_date = to_date or timezone.localdate()
+
+    if progress_callback:
+        progress_callback("download", 0, 0, 0)
+    orders, result = asyncio.run(
+        _async_fetch_boursedirect_transactions(
+            account,
+            portfolio,
+            from_date,
+            to_date,
+            challenge_state=challenge_state,
+            code=code,
+            method=method,
+        )
+    )
+    if orders is None:
+        return result
+    if progress_callback:
+        progress_callback("download", 100, len(orders), len(orders))
+    synced_count = _persist_boursedirect_transactions(
+        portfolio,
+        orders,
+        progress_callback=(
+            lambda percent, processed, total: progress_callback(
+                "transactions", percent, processed, total
+            )
+            if progress_callback
+            else None
+        ),
+    )
+    if progress_callback:
+        progress_callback("instruments", 100, synced_count, synced_count)
+    return TransactionSyncResult(success=True, transactions_synced=synced_count)
+
+
+async def _async_fetch_boursedirect_orders(
+    account: TradingAccount,
+    portfolio: TradingPortfolio,
+    challenge_state: dict[str, Any] | None = None,
+    code: str | None = None,
+    method: str = "totp",
+) -> tuple[list[Any] | None, OrderSyncResult]:
+    """Login to Bourse Direct and fetch the orders of one portfolio.
+
+    Returns:
+        A ``(orders, result)`` tuple. ``orders`` is None when the fetch
+        failed; ``result`` then carries the error or the 2FA challenge.
+    """
+    from boursedirect_api import BourseDirectClient
+    from boursedirect_api.exceptions import BourseDirectError
+
+    client = BourseDirectClient()
+    authenticated = False
+    try:
+        async with client:
+            if not challenge_state and await _restore_boursedirect_session(client, account):
+                authenticated = True
+            elif challenge_state:
+                cookies = [
+                    cookie
+                    for cookie in challenge_state.get("cookies", [])
+                    if _is_boursedirect_domain(cookie.get("domain"))
+                ]
+                if not cookies:
+                    return None, OrderSyncResult(
+                        success=False,
+                        error_message=(
+                            "Session Bourse Direct invalide : aucun cookie "
+                            "appartenant au domaine boursedirect.fr. "
+                            "Relancez la connexion."
+                        ),
+                    )
+                for cookie in cookies:
+                    client.session.cookies.set(
+                        cookie["name"],
+                        cookie["value"],
+                        domain=cookie.get("domain"),
+                        path=cookie.get("path", "/"),
+                    )
+                client._username = account.broker_username
+                client._two_factor_pending = True
+                await client.login_with_2fa(
+                    account.broker_username,
+                    account.broker_password,
+                    code or "",
+                    method=method,
+                )
+                authenticated = True
+            else:
+                response = await client.login(
+                    account.broker_username, account.broker_password
+                )
+                if response.get("two_factor_required"):
+                    active = await client.get_2fa_active_systems()
+                    methods = [
+                        str(item.get("type", "")).lower()
+                        for item in active.get("systems", [])
+                        if isinstance(item, dict) and item.get("enabled") is True
+                    ]
+                    selected_method = next(
+                        (
+                            candidate
+                            for candidate in ("totp", "sms", "email")
+                            if candidate in methods
+                        ),
+                        "totp",
+                    )
+                    cookies = [
+                        {
+                            "name": cookie.name,
+                            "value": cookie.value,
+                            "domain": cookie.domain,
+                            "path": cookie.path,
+                        }
+                        for cookie in client.session.cookies.jar
+                    ]
+                    return None, OrderSyncResult(
+                        success=False,
+                        login_result=LoginResult(
+                            success=False,
+                            requires_2fa=True,
+                            two_factor_methods=[selected_method],
+                            error_message="Validation à deux facteurs requise.",
+                            challenge_state={"cookies": cookies},
+                        ),
+                    )
+                authenticated = True
+            await _persist_boursedirect_session(client, account)
+            orders = await client.list_transactions(portfolio.broker_portfolio_id)
+            return orders, OrderSyncResult(success=True, orders_synced=len(orders))
+    except BourseDirectError as exc:
+        return None, OrderSyncResult(
+            success=False,
+            login_result=(
+                LoginResult(
+                    success=False,
+                    requires_2fa=True,
+                    two_factor_methods=[method],
+                    error_message="Code de validation incorrect, veuillez réessayer.",
+                    challenge_state=challenge_state,
+                )
+                if challenge_state and not authenticated
+                else None
+            ),
+            error_message=(
+                "Code de validation incorrect, veuillez réessayer."
+                if challenge_state and not authenticated
+                else f"Erreur Bourse Direct : {exc}"
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001 - broker/network failures are shown in UI
+        logger.exception("Bourse Direct order sync failed")
+        return None, OrderSyncResult(
+            success=False, error_message=f"Erreur Bourse Direct : {exc}"
+        )
+
+
+async def _fetch_degiro_orders(
+    account: TradingAccount,
+    session_data: dict[str, Any],
+) -> tuple[list[Any], dict[str, Any]]:
+    """Fetch the currently open Degiro orders and the exchange dictionary.
+
+    Args:
+        account: Trading account whose stored session is injected.
+        session_data: Decrypted session payload (int_account, session_id, ...).
+
+    Returns:
+        A ``(orders, exchanges)`` tuple. ``exchanges`` is empty when the
+        dictionary fetch fails (best-effort metadata).
+    """
+    client = _build_client(account)
+    async with client:
+        session = Session(
+            int_account=session_data["int_account"],
+            session_id=session_data["session_id"],
+            username=account.broker_username,
+            device_id=session_data.get("device_id", ""),
+            user_tokens=session_data.get("user_tokens", []),
+        )
+        client.set_session(session)
+        orders = await client.get_open_orders(with_product_info=True)
+        try:
+            exchanges = await client.get_exchanges()
+        except DegiroError:
+            # Exchange names are best-effort metadata; a dictionary failure
+            # must not fail the whole order sync.
+            logger.exception("Degiro exchange dictionary fetch failed")
+            exchanges = {}
+    return orders, exchanges
+
+
+def _persist_degiro_orders(
+    portfolio: TradingPortfolio,
+    orders: list[Any],
+    exchanges: dict[str, Any],
+) -> int:
+    """Upsert Degiro open orders into BrokerOrder rows.
+
+    The Degiro orders section only lists orders that are currently open, so
+    any stored order missing from the snapshot is deleted (executed or
+    cancelled elsewhere).
+
+    Args:
+        portfolio: Portfolio the orders belong to.
+        orders: Connector ``Order`` objects (with ``product_info`` attached).
+        exchanges: Exchange dictionary keyed by Degiro exchange id.
+
+    Returns:
+        Number of orders synchronized.
+    """
+    synced = 0
+    snapshot_ids: set[str] = set()
+    with transaction.atomic():
+        for order in orders:
+            broker_order_id = str(getattr(order, "id", "") or "")
+            if not broker_order_id:
+                continue
+            snapshot_ids.add(broker_order_id)
+            product = getattr(order, "product_info", None)
+            exchange_id = str(getattr(product, "exchange_id", "") or "")
+            exchange = exchanges.get(exchange_id)
+            mic = str(getattr(exchange, "mic_code", "") or "") if exchange else ""
+            side = (
+                BrokerOrder.Side.SELL
+                if str(getattr(order, "buysell", "")) == "S"
+                else BrokerOrder.Side.BUY
+            )
+            BrokerOrder.objects.update_or_create(
+                portfolio=portfolio,
+                broker_order_id=broker_order_id,
+                defaults={
+                    "side": side,
+                    "order_type": str(getattr(order, "order_type", "") or "")[:20],
+                    "status": "open",
+                    "is_open": True,
+                    "instrument_name": str(
+                        getattr(product, "name", "") or ""
+                    )[:255],
+                    "ticker": str(getattr(product, "symbol", "") or "")[:50],
+                    "isin": str(getattr(product, "isin", "") or "")[:20],
+                    "currency": str(getattr(order, "currency", "") or "")[:10],
+                    "mic": mic[:20],
+                    "quantity_asked": _decimal_or_none(getattr(order, "size", None)),
+                    "limit_price": _decimal_or_none(getattr(order, "price", None)),
+                    "stop_price": _decimal_or_none(
+                        getattr(order, "stop_price", None)
+                    ),
+                    "creation_date": _parse_degiro_datetime(
+                        getattr(order, "date", None)
+                    ),
+                    "is_cancellable": bool(
+                        getattr(order, "is_deletable", False)
+                    ),
+                },
+            )
+            synced += 1
+        BrokerOrder.objects.filter(portfolio=portfolio).exclude(
+            broker_order_id__in=snapshot_ids
+        ).delete()
+    return synced
+
+
+def sync_orders(
+    account: TradingAccount,
+    *,
+    portfolio: TradingPortfolio | None = None,
+    progress_callback=None,
+    challenge_state: dict[str, Any] | None = None,
+    code: str | None = None,
+    method: str = "totp",
+) -> OrderSyncResult:
+    """Synchronize the orders of one portfolio from the broker.
+
+    Args:
+        account: Broker account whose credentials are used to authenticate.
+        portfolio: Portfolio to sync; defaults to the first active portfolio.
+        progress_callback: Optional ``(stage, percent, processed, total)`` hook.
+
+    Returns:
+        An :class:`OrderSyncResult` describing the outcome.
+    """
+    if account.platform not in (
+        SupportedPlatform.DEGIRO.code,
+        SupportedPlatform.BOURSE_DIRECT.code,
+    ):
+        return OrderSyncResult(
+            success=False,
+            error_message=(
+                f"Le connecteur {account.platform_name} ne prend pas encore "
+                "en charge la synchronisation des ordres."
+            ),
+        )
+    portfolio = portfolio or account.portfolios.filter(is_active=True).first()
+    if portfolio is None:
+        return OrderSyncResult(
+            success=False,
+            error_message=(
+                "Aucun portefeuille découvert pour ce compte. "
+                "Lancez la découverte des portefeuilles du broker."
+            ),
+        )
+    if portfolio.account_id != account.pk:
+        return OrderSyncResult(
+            success=False, error_message="Le portefeuille ne correspond pas au compte."
+        )
+
+    if account.platform == SupportedPlatform.DEGIRO.code:
+        try:
+            fetched = _fetch_with_auto_login(
+                account, lambda session: _fetch_degiro_orders(account, session)
+            )
+        except DegiroError as exc:
+            logger.exception("Degiro order sync error")
+            return OrderSyncResult(
+                success=False, error_message=f"Erreur Degiro: {exc}"
+            )
+        except httpx.HTTPError as exc:
+            logger.exception("Degiro network error during order sync")
+            return OrderSyncResult(
+                success=False, error_message=_network_error_message(exc)
+            )
+        if isinstance(fetched, LoginResult):
+            return OrderSyncResult(
+                success=False,
+                error_message=fetched.error_message,
+                login_result=fetched,
+            )
+        orders, exchanges = fetched
+        if progress_callback:
+            progress_callback("download", 100, len(orders), len(orders))
+        synced_count = _persist_degiro_orders(portfolio, orders, exchanges)
+        if progress_callback:
+            progress_callback("orders", 100, synced_count, synced_count)
+        return OrderSyncResult(success=True, orders_synced=synced_count)
+
+    orders, result = asyncio.run(
+        _async_fetch_boursedirect_orders(
+            account,
+            portfolio,
+            challenge_state=challenge_state,
+            code=code,
+            method=method,
+        )
+    )
+    if orders is None:
+        return result
+    if progress_callback:
+        progress_callback("download", 100, len(orders), len(orders))
+    synced_count = _persist_orders(portfolio, orders)
+    if progress_callback:
+        progress_callback("orders", 100, synced_count, synced_count)
+    return OrderSyncResult(success=True, orders_synced=synced_count)
+
+
+async def _async_fetch_boursedirect_positions(
+    account: TradingAccount,
+    portfolio: TradingPortfolio,
+    challenge_state: dict[str, Any] | None = None,
+    code: str | None = None,
+    method: str = "totp",
+) -> tuple[list[Any] | None, SyncResult]:
+    """Login to Bourse Direct and fetch the positions of one portfolio.
+
+    Returns:
+        A ``(positions, result)`` tuple. ``positions`` is None when the
+        fetch failed; ``result`` then carries the error or the 2FA
+        challenge.
+    """
+    from boursedirect_api import BourseDirectClient
+    from boursedirect_api.exceptions import BourseDirectError
+
+    client = BourseDirectClient()
+    authenticated = False
+    try:
+        async with client:
+            if not challenge_state and await _restore_boursedirect_session(client, account):
+                authenticated = True
+            elif challenge_state:
+                cookies = [
+                    cookie
+                    for cookie in challenge_state.get("cookies", [])
+                    if _is_boursedirect_domain(cookie.get("domain"))
+                ]
+                if not cookies:
+                    return None, SyncResult(
+                        success=False,
+                        error_message=(
+                            "Session Bourse Direct invalide : aucun cookie "
+                            "appartenant au domaine boursedirect.fr. "
+                            "Relancez la connexion."
+                        ),
+                    )
+                for cookie in cookies:
+                    client.session.cookies.set(
+                        cookie["name"],
+                        cookie["value"],
+                        domain=cookie.get("domain"),
+                        path=cookie.get("path", "/"),
+                    )
+                client._username = account.broker_username
+                client._two_factor_pending = True
+                await client.login_with_2fa(
+                    account.broker_username,
+                    account.broker_password,
+                    code or "",
+                    method=method,
+                )
+                authenticated = True
+            else:
+                response = await client.login(
+                    account.broker_username, account.broker_password
+                )
+                if response.get("two_factor_required"):
+                    active = await client.get_2fa_active_systems()
+                    methods = [
+                        str(item.get("type", "")).lower()
+                        for item in active.get("systems", [])
+                        if isinstance(item, dict) and item.get("enabled") is True
+                    ]
+                    selected_method = next(
+                        (
+                            candidate
+                            for candidate in ("totp", "sms", "email")
+                            if candidate in methods
+                        ),
+                        "totp",
+                    )
+                    cookies = [
+                        {
+                            "name": cookie.name,
+                            "value": cookie.value,
+                            "domain": cookie.domain,
+                            "path": cookie.path,
+                        }
+                        for cookie in client.session.cookies.jar
+                    ]
+                    return None, SyncResult(
+                        success=False,
+                        login_result=LoginResult(
+                            success=False,
+                            requires_2fa=True,
+                            two_factor_methods=[selected_method],
+                            error_message="Validation à deux facteurs requise.",
+                            challenge_state={"cookies": cookies},
+                        ),
+                    )
+                authenticated = True
+            await _persist_boursedirect_session(client, account)
+            positions = await client.list_positions(portfolio.broker_portfolio_id)
+            return positions, SyncResult(
+                success=True, positions_synced=len(positions)
+            )
+    except BourseDirectError as exc:
+        return None, SyncResult(
+            success=False,
+            login_result=(
+                LoginResult(
+                    success=False,
+                    requires_2fa=True,
+                    two_factor_methods=[method],
+                    error_message="Code de validation incorrect, veuillez réessayer.",
+                    challenge_state=challenge_state,
+                )
+                if challenge_state and not authenticated
+                else None
+            ),
+            error_message=(
+                "Code de validation incorrect, veuillez réessayer."
+                if challenge_state and not authenticated
+                else f"Erreur Bourse Direct : {exc}"
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001 - broker/network failures are shown in UI
+        logger.exception("Bourse Direct positions sync failed")
+        return None, SyncResult(
+            success=False, error_message=f"Erreur Bourse Direct : {exc}"
+        )
+
+
+def _persist_boursedirect_positions(portfolio: TradingPortfolio, positions: list[Any]) -> int:
+    """Upsert connector positions into Position rows.
+
+    Positions with a zero quantity or without any identifier are skipped;
+    positions no longer returned by the broker are deleted.
+
+    Args:
+        portfolio: Portfolio the positions belong to.
+        positions: Connector ``Position`` objects.
+
+    Returns:
+        Number of positions persisted.
+    """
+    existing_ids: set[str] = set()
+    with transaction.atomic():
+        for position in positions:
+            quantity = _decimal_or_none(getattr(position, "quantity", None))
+            if not quantity:
+                continue
+            broker_id = str(getattr(position, "instrument_id", "") or "")
+            if not broker_id:
+                broker_id = "-".join(
+                    str(part)
+                    for part in (
+                        getattr(position, "isin", None),
+                        getattr(position, "market", None),
+                        getattr(position, "currency", None),
+                    )
+                    if part
+                )
+            if not broker_id:
+                continue
+            existing_ids.add(broker_id)
+            Position.objects.update_or_create(
+                portfolio=portfolio,
+                broker_position_id=broker_id[:100],
+                defaults={
+                    "instrument_id": str(
+                        getattr(position, "instrument_id", "") or ""
+                    )[:100],
+                    "name": str(getattr(position, "name", "") or "")[:255],
+                    "ticker": str(getattr(position, "ticker", "") or "")[:50],
+                    "isin": str(getattr(position, "isin", "") or "")[:20],
+                    "market": str(getattr(position, "market", "") or "")[:50],
+                    "currency": str(getattr(position, "currency", "") or "EUR")[:10],
+                    "quantity": quantity,
+                    "current_price": _decimal_or_none(
+                        getattr(position, "current_price", None)
+                    ),
+                    "market_value": _decimal_or_none(
+                        getattr(position, "valuation", None)
+                    ),
+                    "average_cost": _decimal_or_none(
+                        getattr(position, "pru", None)
+                    ),
+                    "unrealized_pl": _decimal_or_none(
+                        getattr(position, "gain_loss", None)
+                    ),
+                    "unrealized_pl_percent": _decimal_or_none(
+                        getattr(position, "gain_loss_percent", None)
+                    ),
+                    "weight_percent": _decimal_or_none(
+                        getattr(position, "weight", None)
+                    ),
+                },
+            )
+        Position.objects.filter(portfolio=portfolio).exclude(
+            broker_position_id__in=existing_ids
+        ).delete()
+    return len(existing_ids)
+
+
+def sync_boursedirect_positions(
+    account: TradingAccount,
+    *,
+    portfolio: TradingPortfolio | None = None,
+    progress_callback=None,
+    challenge_state: dict[str, Any] | None = None,
+    code: str | None = None,
+    method: str = "totp",
+) -> SyncResult:
+    """Synchronize the positions of one portfolio from Bourse Direct.
+
+    Args:
+        account: Broker account whose credentials are used to authenticate.
+        portfolio: Portfolio to sync; defaults to the first active portfolio.
+        progress_callback: Optional ``(stage, percent, processed, total)`` hook.
+
+    Returns:
+        A :class:`SyncResult` describing the outcome.
+    """
+    if account.platform != SupportedPlatform.BOURSE_DIRECT.code:
+        return SyncResult(
+            success=False,
+            error_message=(
+                f"Le connecteur {account.platform_name} ne prend pas encore "
+                "en charge la synchronisation des positions."
+            ),
+        )
+    portfolio = portfolio or account.portfolios.filter(is_active=True).first()
+    if portfolio is None:
+        return SyncResult(
+            success=False,
+            error_message=(
+                "Aucun portefeuille découvert pour ce compte. "
+                "Lancez la découverte des portefeuilles du broker."
+            ),
+        )
+    if portfolio.account_id != account.pk:
+        return SyncResult(
+            success=False, error_message="Le portefeuille ne correspond pas au compte."
+        )
+
+    if progress_callback:
+        progress_callback("positions", 0, 0, 0)
+    positions, result = asyncio.run(
+        _async_fetch_boursedirect_positions(
+            account,
+            portfolio,
+            challenge_state=challenge_state,
+            code=code,
+            method=method,
+        )
+    )
+    if positions is None:
+        return result
+    if progress_callback:
+        progress_callback("positions", 100, len(positions), len(positions))
+    synced_count = _persist_boursedirect_positions(portfolio, positions)
+    snapshot_at = timezone.now()
+    account.portfolio_snapshot_at = snapshot_at
+    account.last_sync_at = snapshot_at
+    account.save(
+        update_fields=["last_sync_at", "portfolio_snapshot_at", "updated_at"]
+    )
+    portfolio.last_sync_at = snapshot_at
+    portfolio.save(update_fields=["last_sync_at", "updated_at"])
+    if progress_callback:
+        progress_callback("positions", 100, synced_count, synced_count)
+    return SyncResult(success=True, positions_synced=synced_count)
+
+
+def _derive_boursedirect_currency(broker_portfolio_id: str) -> str:
+    """Derive the cash currency from a Bourse Direct portfolio identifier.
+
+    Bourse Direct portfolio ids end with their currency code, e.g.
+    ``508TI00012345678EUR`` -> ``EUR``. When the suffix is not three
+    uppercase letters, fall back to the ``TOTAL`` key: the connector only
+    exposes an aggregate balance, never a per-currency breakdown.
+    """
+    match = re.search(r"([A-Z]{3})$", broker_portfolio_id or "")
+    return match.group(1) if match else "TOTAL"
+
+
+async def _async_fetch_boursedirect_balance(
+    account: TradingAccount,
+    portfolio: TradingPortfolio,
+    *,
+    challenge_state: dict[str, Any] | None = None,
+    code: str | None = None,
+    method: str = "totp",
+) -> tuple[Any, SyncResult]:
+    """Login to Bourse Direct and fetch the aggregate balance of a portfolio.
+
+    Returns:
+        A ``(balance, result)`` tuple. ``balance`` is None when the fetch
+        failed; ``result`` then carries the error or the 2FA challenge.
+    """
+    from boursedirect_api import BourseDirectClient
+    from boursedirect_api.exceptions import BourseDirectError
+
+    client = BourseDirectClient()
+    authenticated = False
+    try:
+        async with client:
+            if not challenge_state and await _restore_boursedirect_session(client, account):
+                authenticated = True
+            elif challenge_state:
+                cookies = [
+                    cookie
+                    for cookie in challenge_state.get("cookies", [])
+                    if _is_boursedirect_domain(cookie.get("domain"))
+                ]
+                if not cookies:
+                    return None, SyncResult(
+                        success=False,
+                        error_message=(
+                            "Session Bourse Direct invalide : aucun cookie "
+                            "appartenant au domaine boursedirect.fr. "
+                            "Relancez la connexion."
+                        ),
+                    )
+                for cookie in cookies:
+                    client.session.cookies.set(
+                        cookie["name"],
+                        cookie["value"],
+                        domain=cookie.get("domain"),
+                        path=cookie.get("path", "/"),
+                    )
+                client._username = account.broker_username
+                client._two_factor_pending = True
+                await client.login_with_2fa(
+                    account.broker_username,
+                    account.broker_password,
+                    code or "",
+                    method=method,
+                )
+                authenticated = True
+            else:
+                response = await client.login(
+                    account.broker_username, account.broker_password
+                )
+                if response.get("two_factor_required"):
+                    active = await client.get_2fa_active_systems()
+                    methods = [
+                        str(item.get("type", "")).lower()
+                        for item in active.get("systems", [])
+                        if isinstance(item, dict) and item.get("enabled") is True
+                    ]
+                    selected_method = next(
+                        (
+                            candidate
+                            for candidate in ("totp", "sms", "email")
+                            if candidate in methods
+                        ),
+                        "totp",
+                    )
+                    cookies = [
+                        {
+                            "name": cookie.name,
+                            "value": cookie.value,
+                            "domain": cookie.domain,
+                            "path": cookie.path,
+                        }
+                        for cookie in client.session.cookies.jar
+                    ]
+                    return None, SyncResult(
+                        success=False,
+                        login_result=LoginResult(
+                            success=False,
+                            requires_2fa=True,
+                            two_factor_methods=[selected_method],
+                            error_message="Validation à deux facteurs requise.",
+                            challenge_state={"cookies": cookies},
+                        ),
+                    )
+                authenticated = True
+            await _persist_boursedirect_session(client, account)
+            balance = await client.get_balance(portfolio.broker_portfolio_id)
+            if balance is None:
+                return None, SyncResult(
+                    success=False,
+                    error_message=(
+                        "Le broker n'a renvoyé aucun solde pour ce portefeuille."
+                    ),
+                )
+            return balance, SyncResult(success=True)
+    except BourseDirectError as exc:
+        return None, SyncResult(
+            success=False,
+            login_result=(
+                LoginResult(
+                    success=False,
+                    requires_2fa=True,
+                    two_factor_methods=[method],
+                    error_message="Code de validation incorrect, veuillez réessayer.",
+                    challenge_state=challenge_state,
+                )
+                if challenge_state and not authenticated
+                else None
+            ),
+            error_message=(
+                "Code de validation incorrect, veuillez réessayer."
+                if challenge_state and not authenticated
+                else f"Erreur Bourse Direct : {exc}"
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001 - broker/network failures are shown in UI
+        logger.exception("Bourse Direct balance fetch failed")
+        return None, SyncResult(
+            success=False, error_message=f"Erreur Bourse Direct : {exc}"
+        )
+
+
+def sync_boursedirect_cash(
+    account: TradingAccount,
+    *,
+    portfolio: TradingPortfolio | None = None,
+    progress_callback=None,
+    challenge_state: dict[str, Any] | None = None,
+    code: str | None = None,
+    method: str = "totp",
+) -> SyncResult:
+    """Store the aggregate cash balance reported by Bourse Direct.
+
+    Bourse Direct exposes a single aggregate balance (no per-currency
+    breakdown and no per-movement cash flows), so only the cash valuation
+    is stored, under the currency derived from the portfolio id suffix
+    (or ``TOTAL`` when it cannot be derived). Per-movement cash records
+    (like Degiro's) are intentionally not created: the broker provides no
+    such endpoint.
+
+    Args:
+        account: Broker account whose credentials are used to authenticate.
+        portfolio: Portfolio to sync; defaults to the first active portfolio.
+        progress_callback: Optional ``(stage, percent, processed, total)`` hook.
+
+    Returns:
+        A :class:`SyncResult` describing the outcome.
+    """
+    if account.platform != SupportedPlatform.BOURSE_DIRECT.code:
+        return SyncResult(
+            success=False,
+            error_message=(
+                f"Le connecteur {account.platform_name} ne prend pas encore "
+                "en charge la synchronisation du cash."
+            ),
+        )
+    portfolio = portfolio or account.portfolios.filter(is_active=True).first()
+    if portfolio is None:
+        return SyncResult(
+            success=False,
+            error_message=(
+                "Aucun portefeuille découvert pour ce compte. "
+                "Lancez la découverte des portefeuilles du broker."
+            ),
+        )
+    if portfolio.account_id != account.pk:
+        return SyncResult(
+            success=False, error_message="Le portefeuille ne correspond pas au compte."
+        )
+
+    if progress_callback:
+        progress_callback("cash", 0, 0, 0)
+    balance, result = asyncio.run(
+        _async_fetch_boursedirect_balance(
+            account,
+            portfolio,
+            challenge_state=challenge_state,
+            code=code,
+            method=method,
+        )
+    )
+    if balance is None:
+        return result
+    cash_valuation = balance.cash_valuation
+    currency = _derive_boursedirect_currency(portfolio.broker_portfolio_id)
+    account.cash_balances = {
+        currency: {
+            "total": float(cash_valuation) if cash_valuation is not None else None,
+            "flatex_cash": (
+                float(cash_valuation) if cash_valuation is not None else None
+            ),
+            "unsettled_cash": None,
+        }
+    }
+    snapshot_at = timezone.now()
+    account.last_sync_at = snapshot_at
+    account.save(
+        update_fields=["last_sync_at", "cash_balances", "updated_at"]
+    )
+    if progress_callback:
+        progress_callback("cash", 100, 1, 1)
+    return SyncResult(success=True)

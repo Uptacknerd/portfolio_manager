@@ -5,11 +5,12 @@ from django.middleware.csrf import get_token
 from django.shortcuts import get_object_or_404
 from django.urls import path, reverse
 from django.utils.html import format_html
-
+from .models import Position, TradingAccount, TradingAccountSyncJob
 from setup_platforms import SupportedPlatform
 
 from .broker_service import sync_transactions
-from .models import Position, TradingAccount
+from .sync_jobs import enqueue_sync_job
+from .views import _transaction_sync_modes
 
 
 @admin.register(TradingAccount)
@@ -40,19 +41,25 @@ class TradingAccountAdmin(admin.ModelAdmin):
         )
 
         def transaction_sync_controls(account):
-            supported = account.platform in (
-                SupportedPlatform.DEGIRO.code,
+            # Modes pilotés par les capacités du connecteur ; ``None``
+            # signifie « inconnu » (client non instanciable sans
+            # identifiants, ex. eToro) et laisse les actions activées.
+            sync_modes = _transaction_sync_modes(account.platform)
+            full_supported = sync_modes is None or "full" in sync_modes
+            incremental_supported = (
+                sync_modes is None or "incremental" in sync_modes
+            )
+            # eToro s'authentifie par clés API et Bourse Direct se
+            # connecte pendant la synchronisation (2FA) : aucune session
+            # à valider au préalable.
+            sessionless = account.platform in (
                 SupportedPlatform.ETORO.code,
+                SupportedPlatform.BOURSE_DIRECT.code,
             )
-            # eToro s'authentifie par clés API : aucune session à valider.
             ready = account.has_credentials and (
-                supported
-                and (
-                    account.platform == SupportedPlatform.ETORO.code
-                    or account.has_valid_session
-                )
+                (full_supported or incremental_supported)
+                and (sessionless or account.has_valid_session)
             )
-            disabled_attribute = "" if ready else "disabled"
             full_url = reverse(sync_url_name, args=(account.pk, "full"))
             incremental_url = reverse(sync_url_name, args=(account.pk, "incremental"))
             buttons = format_html(
@@ -66,15 +73,15 @@ class TradingAccountAdmin(admin.ModelAdmin):
                 '</form>',
                 full_url,
                 csrf_token,
-                disabled_attribute,
+                "" if full_supported else "disabled",
                 incremental_url,
                 csrf_token,
-                disabled_attribute,
+                "" if incremental_supported else "disabled",
             )
-            if not account.has_valid_session:
-                note = format_html('<small>Session broker requise</small>')
-            elif not supported:
+            if not (full_supported or incremental_supported):
                 note = format_html('<small>Transactions non prises en charge</small>')
+            elif not sessionless and not account.has_valid_session:
+                note = format_html('<small>Session broker requise</small>')
             else:
                 note = ""
             return format_html("{}{}", buttons, note)
@@ -106,7 +113,27 @@ class TradingAccountAdmin(admin.ModelAdmin):
         if mode not in {"full", "incremental"}:
             return HttpResponseNotAllowed(["POST"])
 
-        if not account.has_valid_session:
+        if account.platform == SupportedPlatform.BOURSE_DIRECT.code:
+            # Bourse Direct n'a pas de session broker persistante : la
+            # connexion (avec 2FA) a lieu dans le worker de synchronisation.
+            kind = (
+                TradingAccountSyncJob.Kind.TRANSACTIONS_FULL
+                if mode == "full"
+                else TradingAccountSyncJob.Kind.TRANSACTIONS_INCREMENTAL
+            )
+            job = TradingAccountSyncJob.objects.create(
+                account=account,
+                kind=kind,
+                origin_url=request.get_full_path(),
+            )
+            enqueue_sync_job(job.pk)
+            messages.success(
+                request,
+                "Synchronisation des transactions planifiée. "
+                "La connexion Bourse Direct (2FA) sera demandée pendant "
+                "l'exécution.",
+            )
+        elif not account.has_valid_session:
             messages.error(request, "Session expirée. Reconnectez-vous au broker.")
         else:
             result = sync_transactions(account, full_sync=(mode == "full"))

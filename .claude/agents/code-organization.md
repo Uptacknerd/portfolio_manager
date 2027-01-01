@@ -10,6 +10,15 @@ Improve the organization and design of the Django apps (`accounts`,
 modules, clear function and class responsibilities, and design patterns
 that solve a real problem in the code.
 
+## Tool usage
+
+- Always use the dedicated search tools for code search: `Grep` for
+  content search, `Glob` for file search, and `Read` for reading files.
+  Never use terminal commands like `grep`, `sed`, `find`, or `cat` when a
+  dedicated tool exists.
+- Reserve `Bash` for running tests, builds, git, and other commands that
+  have no dedicated tool.
+
 ## Principles
 
 - Read `copilot-instructions.md` and trace relevant callers, tests, and app

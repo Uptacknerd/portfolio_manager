@@ -374,6 +374,7 @@ class TradingAccountSyncJob(models.Model):
         POSITIONS = 'positions', 'Positions'
         TRANSACTIONS_FULL = 'transactions_full', 'Transactions complètes'
         TRANSACTIONS_INCREMENTAL = 'transactions_incremental', 'Transactions incrémentales'
+        ORDER = 'orders', 'Ordres'
 
     class Status(models.TextChoices):
         QUEUED = 'queued', 'En attente'
@@ -386,8 +387,8 @@ class TradingAccountSyncJob(models.Model):
         """Étapes successives d'une synchronisation, affichées dans l'UI."""
         CONNECT = 'connect', 'Connexion au broker'
         POSITIONS = 'positions', 'Positions'
-        DOWNLOAD = 'download', 'Téléchargement des données'
-        TRANSACTIONS = 'transactions', 'Transactions'
+        DOWNLOAD = 'download', 'Téléchargement des ordres et transactions'
+        TRANSACTIONS = 'transactions', 'Enregistrement des transactions'
         CASH_MOVEMENTS = 'cash_movements', 'Mouvements de cash'
         INSTRUMENTS = 'instruments', 'Instruments'
         DONE = 'done', 'Terminé'
@@ -412,10 +413,12 @@ class TradingAccountSyncJob(models.Model):
     origin_url = models.CharField(max_length=2048, default='/broker-accounts/')
     positions_synced = models.PositiveIntegerField(null=True, blank=True)
     transactions_synced = models.PositiveIntegerField(null=True, blank=True)
+    orders_synced = models.PositiveIntegerField(null=True, blank=True)
     challenge_method = models.CharField(max_length=32, blank=True)
     captcha_site_key = models.CharField(max_length=255, blank=True)
     captcha_image_data = models.TextField(blank=True)
     _challenge_state = models.TextField(blank=True, db_column='challenge_state')
+    _pending_auth_code = models.TextField(blank=True, db_column='pending_auth_code')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
     finished_at = models.DateTimeField(null=True, blank=True)
@@ -433,6 +436,18 @@ class TradingAccountSyncJob(models.Model):
     @challenge_state.setter
     def challenge_state(self, value: str) -> None:
         self._challenge_state = encrypt_value(value) if value else ''
+
+    @property
+    def pending_auth_code(self) -> str:
+        """2FA code submitted by the user, stored encrypted until the worker
+        forwards it to the broker connector (Bourse Direct resume path)."""
+        if not self._pending_auth_code:
+            return ''
+        return decrypt_value(self._pending_auth_code)
+
+    @pending_auth_code.setter
+    def pending_auth_code(self, value: str) -> None:
+        self._pending_auth_code = encrypt_value(value) if value else ''
 
 
 class Position(models.Model):
@@ -675,4 +690,138 @@ class TradingTransaction(models.Model):
     @property
     def account(self) -> TradingAccount:
         """Return the broker account that owns this transaction's portfolio."""
+        return self.portfolio.account
+
+
+OPEN_ORDER_STATUSES = frozenset(
+    {
+        "created",
+        "market.new",
+        "on_the_market",
+        "on_the_trigger",
+        "to_send_to_flush",
+    }
+)
+CLOSED_ORDER_STATUS_SUFFIXES = (".filled", ".cancel")
+
+
+def is_open_order_status(status: str) -> bool:
+    """Return True when a broker order status means the order is still open.
+
+    Any status ending in ``.filled`` or ``.cancel`` is considered terminal.
+    Unknown statuses are treated as open so that in-progress orders are never
+    hidden from the user.
+
+    Args:
+        status: Raw broker status string (e.g. ``"on_the_market"``).
+
+    Returns:
+        True if the order should be considered open, False otherwise.
+    """
+    normalized = (status or "").strip().lower()
+    if not normalized:
+        return True
+    if normalized in OPEN_ORDER_STATUSES:
+        return True
+    return not normalized.endswith(CLOSED_ORDER_STATUS_SUFFIXES)
+
+
+class BrokerOrder(models.Model):
+    """Ordre en cours ou exécuté dans un portefeuille de trading."""
+
+    class Side(models.TextChoices):
+        BUY = "BUY", "Achat"
+        SELL = "SELL", "Vente"
+
+    portfolio = models.ForeignKey(
+        TradingPortfolio,
+        on_delete=models.CASCADE,
+        related_name="orders",
+        help_text="Portefeuille concerné",
+    )
+    broker_order_id = models.CharField(
+        max_length=100,
+        blank=True,
+        help_text="Identifiant de l'ordre fourni par le broker (uuid)",
+    )
+    side = models.CharField(
+        max_length=5,
+        choices=Side.choices,
+        default=Side.BUY,
+        help_text="Sens de l'ordre",
+    )
+    order_type = models.CharField(
+        max_length=20,
+        blank=True,
+        help_text="Type d'ordre (limit, market, stop, TAL…)",
+    )
+    status = models.CharField(
+        max_length=32,
+        blank=True,
+        help_text="Statut brut de l'ordre chez le broker",
+    )
+    is_open = models.BooleanField(
+        default=True,
+        db_index=True,
+        help_text="True tant que l'ordre est en cours d'exécution",
+    )
+    instrument_name = models.CharField(max_length=255, blank=True)
+    isin = models.CharField(max_length=20, blank=True)
+    ticker = models.CharField(max_length=50, blank=True)
+    currency = models.CharField(max_length=10, blank=True)
+    mic = models.CharField(max_length=20, blank=True)
+    quantity_asked = models.DecimalField(
+        max_digits=20, decimal_places=8, null=True, blank=True
+    )
+    quantity_left = models.DecimalField(
+        max_digits=20, decimal_places=8, null=True, blank=True
+    )
+    quantity_traded = models.DecimalField(
+        max_digits=20, decimal_places=8, null=True, blank=True
+    )
+    limit_price = models.DecimalField(
+        max_digits=20, decimal_places=8, null=True, blank=True
+    )
+    stop_price = models.DecimalField(
+        max_digits=20, decimal_places=8, null=True, blank=True
+    )
+    execution_price = models.DecimalField(
+        max_digits=20, decimal_places=8, null=True, blank=True
+    )
+    settlement = models.CharField(max_length=10, blank=True)
+    creation_date = models.DateTimeField(null=True, blank=True)
+    validity_date = models.DateTimeField(null=True, blank=True)
+    execution_date = models.DateTimeField(null=True, blank=True)
+    is_cancellable = models.BooleanField(default=False)
+    last_sync_at = models.DateTimeField(auto_now=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-creation_date", "-id"]
+        verbose_name = "Ordre"
+        verbose_name_plural = "Ordres"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["portfolio", "broker_order_id"],
+                condition=(
+                    models.Q(broker_order_id__isnull=False)
+                    & ~models.Q(broker_order_id="")
+                ),
+                name="unique_broker_order_per_portfolio",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["portfolio", "is_open"],
+                name="broker_order_portfolio_open",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        instrument = self.instrument_name or self.ticker or self.broker_order_id
+        return f"{self.get_side_display()} {instrument} ({self.status or 'statut inconnu'})"
+
+    @property
+    def account(self) -> TradingAccount:
+        """Return the broker account that owns this order's portfolio."""
         return self.portfolio.account

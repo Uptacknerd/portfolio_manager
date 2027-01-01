@@ -44,6 +44,7 @@ MIDDLEWARE = [
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'accounts.middleware.SessionInactivityMiddleware',
     'accounts.middleware.RedirectNonStaffFromAdminLoginMiddleware',
     'accounts.middleware.SetupWizardMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
@@ -115,3 +116,9 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 LOGIN_REDIRECT_URL = 'trading_accounts:account_list'
 LOGIN_URL = 'login'
 LOGOUT_REDIRECT_URL = 'login'
+
+# Session inactivity timeout in seconds. This server-side setting is the
+# single source of truth and cannot be changed from the application UI.
+SESSION_INACTIVITY_TIMEOUT_SECONDS = 10 * 60
+SESSION_COOKIE_AGE = SESSION_INACTIVITY_TIMEOUT_SECONDS
+SESSION_SAVE_EVERY_REQUEST = True

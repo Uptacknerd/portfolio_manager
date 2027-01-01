@@ -82,8 +82,13 @@
 </div>
 <main class="dashboard positions-page">
   <header class="positions-heading">
+    {% if portfolio %}
+    <h1>Positions — {{ portfolio.name }}</h1>
+    <p>{{ portfolio.account.platform_name }} · {{ portfolio.account.name }} · {{ portfolio.name }}</p>
+    {% else %}
     <h1>Mes positions en cours</h1>
     <p>Positions consolidées sur tous vos comptes de trading.</p>
+    {% endif %}
   </header>
   {% for key, title in position_groups.items %}
     <section class="position-group">
@@ -105,7 +110,7 @@
           {% endif %}
         </tr></thead>
         <tbody>{% for position in title %}<tr>
-          <td data-sort-value="{{ position.name|lower }}">{{ position.name }}</td><td data-sort-value="{{ position.ticker|default:'—'|lower }}">{{ position.ticker|default:'—' }}</td><td data-sort-value="{{ position.portfolio.name|lower }}">{{ position.account.name }} · {{ position.portfolio.name }}</td>
+          <td data-sort-value="{{ position.name|lower }}">{{ position.name }}</td><td data-sort-value="{{ position.ticker|default:'—'|lower }}">{{ position.ticker|default:'—' }}</td><td data-sort-value="{{ position.portfolio.name|lower }}">{{ position.account.platform_name }} · {{ position.portfolio.name }}</td>
           <td data-sort-value="{{ position.quantity }}">{{ position.quantity_display }}</td><td data-sort-value="{{ position.current_price|default_if_none:'' }}">{{ position.current_price_display }} {{ position.currency }}</td>
           <td data-sort-value="{{ position.market_value|default_if_none:'' }}">{{ position.market_value_display }} {{ position.currency }}</td><td data-sort-value="{{ position.unrealized_pl|default_if_none:'' }}">{{ position.unrealized_pl_display }} {{ position.currency }}</td>
         </tr>{% endfor %}</tbody>

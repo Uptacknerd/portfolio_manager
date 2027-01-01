@@ -193,8 +193,8 @@
                 {% csrf_token %}
                 <input type="hidden" name="action" value="sync_full">
                 <button type="submit" class="btn-transaction-sync"
-                    {% if not can_sync_transactions %}disabled{% endif %}
-                    title="{% if not can_sync_transactions %}Transactions non prises en charge par ce connecteur{% else %}Récupérer l'historique complet; une reconnexion sera demandée si nécessaire{% endif %}">
+                    {% if not can_sync_full %}disabled{% endif %}
+                    title="{% if not can_sync_full %}Transactions complètes non prises en charge par ce connecteur{% else %}Historique des transactions, positions, ordres et cash ; une reconnexion sera demandée si nécessaire{% endif %}">
                     Synchronisation complète
                 </button>
             </form>
@@ -202,13 +202,33 @@
                 {% csrf_token %}
                 <input type="hidden" name="action" value="sync_incremental">
                 <button type="submit" class="btn-transaction-sync btn-incremental"
-                    {% if not can_sync_transactions %}disabled{% endif %}
-                    title="{% if not can_sync_transactions %}Transactions non prises en charge par ce connecteur{% else %}Récupérer les transactions depuis la dernière date connue{% endif %}">
+                    {% if not can_sync_incremental %}disabled{% endif %}
+                    title="{% if not can_sync_incremental %}Transactions incrémentales non prises en charge par ce connecteur{% else %}Historique des transactions, positions, ordres et cash depuis la dernière date connue{% endif %}">
                     Synchronisation incrémentale
                 </button>
             </form>
+            {% if can_sync_orders %}
+            <form method="post">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="sync_orders">
+                <button type="submit" class="btn-transaction-sync"
+                    title="Récupérer les ordres en cours du portefeuille">
+                    Synchroniser les ordres
+                </button>
+            </form>
+            {% endif %}
+            {% if can_sync_positions %}
+            <form method="post">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="sync_positions">
+                <button type="submit" class="btn-transaction-sync"
+                    title="Récupérer les positions détenues du portefeuille">
+                    Synchroniser les positions
+                </button>
+            </form>
+            {% endif %}
         </div>
-        {% if not can_sync_transactions %}
+        {% if not can_sync_full and not can_sync_incremental %}
             <small>Transactions non prises en charge par ce connecteur.</small>
         {% endif %}
     </section>

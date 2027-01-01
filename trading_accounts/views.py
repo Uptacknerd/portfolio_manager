@@ -33,17 +33,8 @@ from .broker_service import (
 from .encryption import decrypt_value, encrypt_value
 from .models import (
     BrokerInstrument,
+    BrokerOrder,
     CashMovementRecord,
-    Position,
-    TradingAccount,
-    TradingAccountSyncJob,
-    TradingPortfolio,
-    TradingTransaction,
-)
-from .sync_jobs import enqueue_sync_job
-from .encryption import decrypt_value, encrypt_value
-from .models import (
-    BrokerInstrument,
     Position,
     TradingAccount,
     TradingAccountSyncJob,
@@ -77,6 +68,27 @@ def _platform_capabilities(platform_code: str):
         from connectors_contract import Capabilities
 
         return Capabilities()
+
+
+def _transaction_sync_modes(platform_code: str) -> tuple[str, ...] | None:
+    """Return the transaction sync modes supported by a platform.
+
+    Returns ``None`` when the capabilities could not be read (client
+    instantiation failed, e.g. eToro which requires API keys): callers
+    must then treat the modes as unknown and keep the sync actions
+    enabled. A non-None tuple is the authoritative capability set.
+    """
+    if platform_code == SupportedPlatform.ETORO.code:
+        # EtoroClient requires API keys, so _platform_capabilities always
+        # falls back to defaults for it; its connector does support both
+        # transaction sync modes.
+        return None
+    try:
+        return tuple(
+            _platform_capabilities(platform_code).transaction_sync_modes
+        )
+    except Exception:  # noqa: BLE001 - display-only fallback
+        return None
 
 
 def _store_challenge_state(request, account, result: LoginResult):
@@ -121,16 +133,23 @@ def _render_manage_page(
         account_form = TradingAccountForm(instance=account)
     if credentials_form is None:
         credentials_form = BrokerCredentialsForm(instance=account)
+    sync_modes = _transaction_sync_modes(account.platform)
     return render(request, 'trading_accounts/account_manage.html', {
         'account': account,
         'account_form': account_form,
         'credentials_form': credentials_form,
         'portfolios': account.portfolios.all(),
         'can_discover': account.platform in DISCOVERABLE_PLATFORMS,
-        'can_sync_transactions': account.platform in (
-            SupportedPlatform.DEGIRO.code,
-            SupportedPlatform.ETORO.code,
+        # None means "capabilities unknown" (client not instantiable):
+        # keep the buttons enabled rather than guessing.
+        'can_sync_full': sync_modes is None or 'full' in sync_modes,
+        'can_sync_incremental': (
+            sync_modes is None or 'incremental' in sync_modes
         ),
+        # Bourse Direct no longer exposes dedicated orders/positions buttons:
+        # its transaction sync chains orders, positions and cash internally.
+        'can_sync_orders': account.platform == SupportedPlatform.DEGIRO.code,
+        'can_sync_positions': False,
         'challenge': challenge,
         'challenge_action': challenge_action,
         'error_message': error_message,
@@ -209,6 +228,29 @@ class TradingAccountListView(LoginRequiredMixin, ListView):
         return TradingAccount.objects.filter(
             user=self.request.user
         ).prefetch_related('portfolios')
+
+    def get_context_data(self, **kwargs):
+        """Annotate chaque compte avec ses modes de synchro supportés.
+
+        ``sync_modes`` vaut None quand les capabilities du connecteur sont
+        illisibles (client non instantiable sans identifiants) : le template
+        garde alors les boutons activés.
+        """
+        context = super().get_context_data(**kwargs)
+        modes_cache: dict = {}
+        for account in context['accounts']:
+            if account.platform not in modes_cache:
+                modes_cache[account.platform] = _transaction_sync_modes(
+                    account.platform
+                )
+            sync_modes = modes_cache[account.platform]
+            account.can_sync_full = (
+                sync_modes is None or 'full' in sync_modes
+            )
+            account.can_sync_incremental = (
+                sync_modes is None or 'incremental' in sync_modes
+            )
+        return context
 
 
 class AllTransactionsView(LoginRequiredMixin, ListView):
@@ -314,7 +356,13 @@ class AllPositionsView(LoginRequiredMixin, ListView):
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         groups = {'cash': [], 'stock': [], 'forex': [], 'crypto': []}
-        accounts = self.request.user.trading_accounts.all().order_by('name')
+        portfolio = getattr(self, 'portfolio', None)
+        if portfolio is not None:
+            accounts = [portfolio.account]
+        else:
+            accounts = list(
+                self.request.user.trading_accounts.all().order_by('name')
+            )
         for account in accounts:
             for currency, balance in (account.cash_balances or {}).items():
                 groups['cash'].append({
@@ -361,6 +409,28 @@ class AllPositionsView(LoginRequiredMixin, ListView):
                     item.unrealized_pl_display = money(item.unrealized_pl)
                 display_groups[key].append(item)
         context['position_groups'] = display_groups
+        return context
+
+
+class PortfolioPositionsView(AllPositionsView):
+    """Positions courantes d'un portefeuille de l'utilisateur."""
+
+    def get_queryset(self):
+        portfolio = get_object_or_404(
+            TradingPortfolio.objects.select_related('account'),
+            pk=self.kwargs['portfolio_pk'],
+            account__user=self.request.user,
+        )
+        self.portfolio = portfolio
+        return Position.objects.filter(portfolio=portfolio).select_related(
+            'portfolio', 'portfolio__account'
+        )
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context['portfolio'] = self.portfolio
+        context['account'] = self.portfolio.account
+        context['page_title'] = f"Positions — {self.portfolio.name}"
         return context
 
 
@@ -521,6 +591,38 @@ class PortfolioCashMovementsView(LoginRequiredMixin, ListView):
         query = self.request.GET.copy()
         query.pop('page', None)
         context['pagination_query'] = query.urlencode()
+        return context
+
+
+class PortfolioOrdersView(LoginRequiredMixin, ListView):
+    """Ordres en cours d'un portefeuille de l'utilisateur.
+
+    Seuls les ordres encore ouverts (``is_open=True``) sont affichés ; les
+    ordres terminés (exécutés ou annulés) sont exclus.
+    """
+
+    model = BrokerOrder
+    template_name = 'trading_accounts/order_list.html'
+    context_object_name = 'orders'
+    paginate_by = 50
+    login_url = 'login'
+
+    def get_queryset(self):
+        portfolio = get_object_or_404(
+            TradingPortfolio.objects.select_related('account'),
+            pk=self.kwargs['portfolio_pk'],
+            account__user=self.request.user,
+        )
+        self.portfolio = portfolio
+        return BrokerOrder.objects.filter(
+            portfolio=portfolio, is_open=True
+        ).select_related('portfolio', 'portfolio__account')
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context['portfolio'] = self.portfolio
+        context['account'] = self.portfolio.account
+        context['page_title'] = f"Ordres en cours — {self.portfolio.name}"
         return context
 
 
@@ -710,6 +812,12 @@ class BrokerAccountManageView(LoginRequiredMixin, View):
             'sync_incremental': lambda req, acc: _enqueue_account_sync(
                 req, acc, TradingAccountSyncJob.Kind.TRANSACTIONS_INCREMENTAL
             ),
+            'sync_orders': lambda req, acc: _enqueue_account_sync(
+                req, acc, TradingAccountSyncJob.Kind.ORDER
+            ),
+            'sync_positions': lambda req, acc: _enqueue_account_sync(
+                req, acc, TradingAccountSyncJob.Kind.POSITIONS
+            ),
         }
         handler = handlers.get(action)
         if handler is None:
@@ -764,6 +872,29 @@ class BrokerAccountManageView(LoginRequiredMixin, View):
     ) -> LoginResult:
         """Tenter une connexion broker en réutilisant le challenge en session."""
         challenge_state = _pop_challenge_state(request, account)
+        if account.platform == SupportedPlatform.BOURSE_DIRECT.code:
+            # Bourse Direct n'a pas de client Degiro : la reprise de défi
+            # passe par la découverte de portefeuilles, qui gère déjà
+            # login_with_2fa et la réinjection des cookies BD.
+            discovery = discover_boursedirect_portfolios(
+                account,
+                challenge_state=challenge_state,
+                code=(
+                    request.POST.get('totp_code', '').strip()
+                    or request.POST.get('sms_code', '').strip()
+                    or None
+                ),
+                method='totp',
+            )
+            if discovery.login_result is not None:
+                return discovery.login_result
+            if discovery.success:
+                return LoginResult(success=True)
+            return LoginResult(
+                success=False,
+                error_message=discovery.error_message
+                or "Connexion à Bourse Direct impossible.",
+            )
         return login_to_broker(
             account,
             account.broker_password,
@@ -955,6 +1086,30 @@ class SyncJobProgressView(LoginRequiredMixin, View):
             job.save(update_fields=[
                 'status', 'error_message', 'finished_at', '_challenge_state', 'updated_at'
             ])
+            return redirect('trading_accounts:sync_job_detail', pk=job.pk)
+
+        if job.account.platform == SupportedPlatform.BOURSE_DIRECT.code:
+            # Bourse Direct ne passe pas par login_to_broker (qui construit un
+            # client Degiro) : le code saisi est stocké chiffré sur le job et
+            # le worker le transmettra aux fonctions de synchro BD, qui
+            # reprennent la session via login_with_2fa.
+            code = (
+                request.POST.get('totp_code', '').strip()
+                or request.POST.get('sms_code', '').strip()
+            )
+            job.pending_auth_code = code
+            job.status = TradingAccountSyncJob.Status.QUEUED
+            job.progress_message = "Code enregistré; reprise de la synchronisation…"
+            # challenge_state est CONSERVÉ : le worker en a besoin pour
+            # reconstruire challenge_kwargs et reprendre via login_with_2fa.
+            # Le clearing a lieu dans le worker après la reprise.
+            job.auth_error = ''
+            job.error_message = ''
+            job.save(update_fields=[
+                'status', 'progress_message',
+                '_pending_auth_code', 'auth_error', 'error_message', 'updated_at',
+            ])
+            enqueue_sync_job(job.pk)
             return redirect('trading_accounts:sync_job_detail', pk=job.pk)
 
         result = login_to_broker(

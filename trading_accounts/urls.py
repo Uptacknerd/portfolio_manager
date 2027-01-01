@@ -9,6 +9,8 @@ from .views import (
     CurrencyChartsView,
     FullBrokerTransactionSyncView,
     PortfolioCashMovementsView,
+    PortfolioOrdersView,
+    PortfolioPositionsView,
     PortfolioTransactionsView,
     SyncJobHistoryView,
     SyncJobProgressView,
@@ -37,6 +39,16 @@ urlpatterns = [
         'portfolios/<int:portfolio_pk>/cash/',
         PortfolioCashMovementsView.as_view(),
         name='portfolio_cash_movements'
+    ),
+    path(
+        'portfolios/<int:portfolio_pk>/orders/',
+        PortfolioOrdersView.as_view(),
+        name='portfolio_orders'
+    ),
+    path(
+        'portfolios/<int:portfolio_pk>/positions/',
+        PortfolioPositionsView.as_view(),
+        name='portfolio_positions'
     ),
     path(
         'trading-accounts/<int:account_pk>/transactions/',

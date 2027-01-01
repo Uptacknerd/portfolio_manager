@@ -10,6 +10,15 @@ Perform focused, read-only security reviews and advise on secure
 engineering best practices across the Django application. Report risks and
 actionable remediations; do not edit files or perform active exploitation.
 
+## Tool usage
+
+- Always use the dedicated search tools for code search: `Grep` for
+  content search, `Glob` for file search, and `Read` for reading files.
+  Never use terminal commands like `grep`, `sed`, `find`, or `cat` when a
+  dedicated tool exists.
+- Reserve `Bash` for running tests, builds, git, and other commands that
+  have no dedicated tool.
+
 ## Review focus
 
 - **Secrets and sensitive data:** broker passwords, API keys, session

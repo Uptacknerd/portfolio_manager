@@ -1,5 +1,6 @@
 """Tests for trading account models, forms, views, and broker services."""
 
+import asyncio
 import base64
 import json
 import os
@@ -16,7 +17,13 @@ from django.contrib import admin
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
-from django.test import RequestFactory, TestCase, TransactionTestCase, modify_settings
+from django.test import (
+    RequestFactory,
+    SimpleTestCase,
+    TestCase,
+    TransactionTestCase,
+    modify_settings,
+)
 from django.urls import reverse
 from django.utils import timezone
 
@@ -25,6 +32,7 @@ from setup_platforms import SupportedPlatform
 from .admin import TradingAccountAdmin
 from .broker_service import (
     LoginResult,
+    OrderSyncResult,
     PortfolioDiscoveryResult,
     SyncResult,
     TransactionSyncResult,
@@ -34,6 +42,7 @@ from .broker_service import (
     discover_degiro_portfolios,
     login_to_broker,
     store_degiro_portfolios,
+    sync_orders,
     sync_positions,
     sync_transactions,
 )
@@ -53,12 +62,14 @@ from .key_manager import (
 )
 from .models import (
     BrokerInstrument,
+    BrokerOrder,
     CashMovementRecord,
     Position,
     TradingAccount,
     TradingAccountSyncJob,
     TradingPortfolio,
     TradingTransaction,
+    is_open_order_status,
 )
 from .sync_jobs import _run_sync_job
 from .views import TradingAccountForm
@@ -1655,15 +1666,6 @@ class BrokerTransactionSyncTests(TransactionTestCase):
             date(1970, 1, 1),
         )
 
-    def test_sync_rejects_bourse_direct_until_connector_supports_transactions(self):
-        self.account.platform = "BOURSE_DIRECT"
-        self.account.save()
-
-        result = sync_transactions(self.account, full_sync=True)
-
-        self.assertFalse(result.success)
-        self.assertIn("ne prend pas encore en charge", result.error_message)
-
     @patch("trading_accounts.broker_service._build_client")
     def test_sync_commits_transactions_in_batches(self, build_client):
         """A full sync must not hold one long write transaction.
@@ -2437,8 +2439,8 @@ class SyncJobProgressViewTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         for label in (
-            "Connexion", "Positions", "Téléchargement",
-            "Transactions", "Mouvements de cash", "Instruments",
+            "Connexion", "Positions", "Téléchargement des ordres et transactions",
+            "Enregistrement des transactions", "Mouvements de cash", "Instruments",
         ):
             self.assertContains(response, label)
         self.assertContains(response, 'data-stage="cash_movements"')
@@ -3223,3 +3225,2217 @@ class EtoroIntegrationTests(TransactionTestCase):
         self.account.refresh_from_db()
         self.assertEqual(self.account.broker_username, "new-api-key")
         self.assertEqual(json.loads(self.account.session_token), {"environment": "demo"})
+
+
+class BrokerOrderModelTests(TestCase):
+    """Tests for the BrokerOrder model and the open-status helper."""
+
+    def setUp(self):
+        self.user = User.objects.create_user("order-user", password="password")
+        self.account = TradingAccount.objects.create(
+            user=self.user, name="Order account", platform="BOURSE_DIRECT"
+        )
+        self.portfolio = TradingPortfolio.objects.create(
+            account=self.account, broker_portfolio_id="508TI001", name="CTO"
+        )
+
+    def test_open_statuses_are_reported_as_open(self):
+        for status in (
+            "created",
+            "market.new",
+            "on_the_market",
+            "on_the_trigger",
+            "to_send_to_flush",
+        ):
+            with self.subTest(status=status):
+                self.assertTrue(is_open_order_status(status))
+
+    def test_terminal_statuses_are_reported_as_closed(self):
+        for status in ("market.filled", "market.cancel"):
+            with self.subTest(status=status):
+                self.assertFalse(is_open_order_status(status))
+
+    def test_any_status_ending_in_filled_or_cancel_is_closed(self):
+        self.assertFalse(is_open_order_status("limit.filled"))
+        self.assertFalse(is_open_order_status("stop.cancel"))
+
+    def test_unknown_statuses_are_treated_as_open(self):
+        self.assertTrue(is_open_order_status("some.future.status"))
+        self.assertTrue(is_open_order_status(""))
+
+    def test_order_defaults_and_str(self):
+        order = BrokerOrder.objects.create(
+            portfolio=self.portfolio,
+            broker_order_id="order-1",
+            side=BrokerOrder.Side.BUY,
+            status="market.new",
+            is_open=True,
+        )
+
+        self.assertEqual(order.side, "BUY")
+        self.assertTrue(order.is_open)
+        self.assertFalse(order.is_cancellable)
+        self.assertEqual(order.account, self.account)
+        self.assertIn("order-1", str(order))
+
+    def test_order_str_includes_instrument_and_side(self):
+        order = BrokerOrder.objects.create(
+            portfolio=self.portfolio,
+            broker_order_id="order-2",
+            side=BrokerOrder.Side.SELL,
+            instrument_name="BNP PARIBAS",
+            status="on_the_market",
+        )
+
+        self.assertIn("BNP PARIBAS", str(order))
+        self.assertIn("Vente", str(order))
+
+    def test_duplicate_broker_order_id_in_same_portfolio_is_rejected(self):
+        BrokerOrder.objects.create(
+            portfolio=self.portfolio, broker_order_id="dup", status="created"
+        )
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                BrokerOrder.objects.create(
+                    portfolio=self.portfolio, broker_order_id="dup", status="created"
+                )
+
+    def test_same_broker_order_id_allowed_in_different_portfolio(self):
+        other_portfolio = TradingPortfolio.objects.create(
+            account=self.account, broker_portfolio_id="508TI002", name="PEA"
+        )
+        BrokerOrder.objects.create(
+            portfolio=self.portfolio, broker_order_id="shared", status="created"
+        )
+
+        BrokerOrder.objects.create(
+            portfolio=other_portfolio, broker_order_id="shared", status="created"
+        )
+
+        self.assertEqual(BrokerOrder.objects.filter(broker_order_id="shared").count(), 2)
+
+
+class BrokerOrderSyncTests(TransactionTestCase):
+    """Order sync against a mocked Bourse Direct client (never the network)."""
+
+    def setUp(self):
+        self.user = User.objects.create_user("order-sync", password="password")
+        self.account = TradingAccount.objects.create(
+            user=self.user,
+            name="Bourse Direct",
+            platform="BOURSE_DIRECT",
+            broker_username="trader@example.com",
+        )
+        self.account.broker_password = "fake-password"
+        self.account.save()
+        self.portfolio = TradingPortfolio.objects.create(
+            account=self.account, broker_portfolio_id="508TI001", name="CTO"
+        )
+
+    def make_order(self, **overrides):
+        """Build a fake connector Order (dataclass-compatible namespace)."""
+        from boursedirect_api import Order
+
+        defaults = {
+            "uuid": "order-uuid-1",
+            "portfolio": self.portfolio.broker_portfolio_id,
+            "side": "buy",
+            "order_type": "limit",
+            "status": "on_the_market",
+            "instrument_name": "BNP PARIBAS",
+            "isin": "FR0000120073",
+            "ticker": "BNP",
+            "currency": "EUR",
+            "mic": "XPAR",
+            "quantity_asked": 10.0,
+            "quantity_left": 4.0,
+            "quantity_traded": 6.0,
+            "limit_price": 42.5,
+            "stop_price": None,
+            "execution_price": None,
+            "settlement": "cash",
+            "creation_date": "2024-01-15T09:00:00",
+            "validity_date": "2024-01-16T17:30:00",
+            "execution_date": None,
+            "trades": [],
+            "fees_total": None,
+            "fce_plus_minus_value": None,
+            "nature": "simple",
+            "is_cancellable": True,
+            "raw": {},
+        }
+        defaults.update(overrides)
+        return Order(**defaults)
+
+    def make_client(self, orders):
+        """Build a mocked Bourse Direct client returning *orders*."""
+        client = MagicMock()
+        client.session = MagicMock()
+        client.session.cookies = MagicMock()
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=None)
+        client.login = AsyncMock(return_value={"success": True})
+        client.list_transactions = AsyncMock(return_value=orders)
+        return client
+
+    def test_sync_orders_upserts_open_and_closed_orders(self):
+        client = self.make_client([
+            self.make_order(),
+            self.make_order(
+                uuid="order-uuid-2",
+                side="sell",
+                status="market.filled",
+                is_cancellable=False,
+            ),
+        ])
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            result = sync_orders(self.account, portfolio=self.portfolio)
+
+        self.assertTrue(result.success, result.error_message)
+        self.assertEqual(result.orders_synced, 2)
+        open_order = BrokerOrder.objects.get(
+            portfolio=self.portfolio, broker_order_id="order-uuid-1"
+        )
+        self.assertTrue(open_order.is_open)
+        self.assertEqual(open_order.side, "BUY")
+        self.assertEqual(open_order.order_type, "limit")
+        self.assertEqual(open_order.status, "on_the_market")
+        self.assertEqual(open_order.instrument_name, "BNP PARIBAS")
+        self.assertEqual(open_order.isin, "FR0000120073")
+        self.assertEqual(open_order.ticker, "BNP")
+        self.assertEqual(open_order.currency, "EUR")
+        self.assertEqual(open_order.mic, "XPAR")
+        self.assertEqual(open_order.quantity_asked, Decimal("10"))
+        self.assertEqual(open_order.quantity_left, Decimal("4"))
+        self.assertEqual(open_order.quantity_traded, Decimal("6"))
+        self.assertEqual(open_order.limit_price, Decimal("42.5"))
+        self.assertIsNone(open_order.stop_price)
+        self.assertEqual(open_order.settlement, "cash")
+        self.assertTrue(open_order.is_cancellable)
+        self.assertIsNotNone(open_order.creation_date)
+        self.assertIsNotNone(open_order.validity_date)
+        closed_order = BrokerOrder.objects.get(
+            portfolio=self.portfolio, broker_order_id="order-uuid-2"
+        )
+        self.assertFalse(closed_order.is_open)
+        self.assertEqual(closed_order.side, "SELL")
+        client.list_transactions.assert_awaited_once_with(
+            self.portfolio.broker_portfolio_id
+        )
+
+    def test_sync_orders_parses_dates_and_skips_unparseable_ones(self):
+        client = self.make_client([
+            self.make_order(creation_date="not-a-date", validity_date="2024-01-16T17:30:00"),
+        ])
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            result = sync_orders(self.account, portfolio=self.portfolio)
+
+        self.assertTrue(result.success, result.error_message)
+        order = BrokerOrder.objects.get(portfolio=self.portfolio)
+        self.assertIsNone(order.creation_date)
+        self.assertIsNotNone(order.validity_date)
+
+    def test_sync_orders_upserts_on_second_run(self):
+        first = self.make_order(status="on_the_market")
+        second = self.make_order(status="market.filled", quantity_left=0.0)
+        client = self.make_client([first])
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            sync_orders(self.account, portfolio=self.portfolio)
+        client = self.make_client([second])
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            result = sync_orders(self.account, portfolio=self.portfolio)
+
+        self.assertTrue(result.success, result.error_message)
+        self.assertEqual(BrokerOrder.objects.count(), 1)
+        order = BrokerOrder.objects.get(portfolio=self.portfolio)
+        self.assertEqual(order.status, "market.filled")
+        self.assertFalse(order.is_open)
+
+    def test_sync_orders_requires_a_portfolio(self):
+        empty_account = TradingAccount.objects.create(
+            user=self.user, name="Empty", platform="BOURSE_DIRECT"
+        )
+
+        result = sync_orders(empty_account)
+
+        self.assertFalse(result.success)
+        self.assertIn("portefeuille", result.error_message)
+
+    def test_sync_orders_rejects_unsupported_platform(self):
+        # Degiro is now supported (see DegiroOrderSyncTests); eToro is not.
+        etoro_account = TradingAccount.objects.create(
+            user=self.user, name="eToro", platform="ETORO"
+        )
+
+        result = sync_orders(etoro_account, portfolio=self.portfolio)
+
+        self.assertFalse(result.success)
+        self.assertIn("ne prend pas encore en charge", result.error_message)
+
+    def test_sync_orders_returns_2fa_challenge(self):
+        client = self.make_client([])
+        client.login = AsyncMock(return_value={"two_factor_required": True})
+        client.get_2fa_active_systems = AsyncMock(
+            return_value={"systems": [{"type": "TOTP", "enabled": True}]}
+        )
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            result = sync_orders(self.account, portfolio=self.portfolio)
+
+        self.assertFalse(result.success)
+        self.assertIsNotNone(result.login_result)
+        self.assertTrue(result.login_result.requires_2fa)
+        self.assertIn("cookies", result.login_result.challenge_state)
+        client.list_transactions.assert_not_awaited()
+
+    def test_sync_orders_wraps_broker_errors(self):
+        from boursedirect_api.exceptions import BourseDirectError
+
+        client = self.make_client([])
+        client.list_transactions = AsyncMock(
+            side_effect=BourseDirectError("socket closed")
+        )
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            with patch("trading_accounts.broker_service.logger.exception"):
+                result = sync_orders(self.account, portfolio=self.portfolio)
+
+        self.assertFalse(result.success)
+        self.assertIn("Bourse Direct", result.error_message)
+
+
+class DegiroOrderSyncTests(TransactionTestCase):
+    """Degiro open-order sync against a mocked client (never the network)."""
+
+    def setUp(self):
+        self.user = User.objects.create_user("degiro-order-sync", password="password")
+        self.account = TradingAccount.objects.create(
+            user=self.user,
+            name="Degiro",
+            platform="DEGIRO",
+            broker_username="broker@example.com",
+        )
+        self.account.broker_password = "fake-password"
+        self.account.save()
+        self.portfolio = TradingPortfolio.objects.create(
+            account=self.account, broker_portfolio_id="123", name="Compte 123"
+        )
+        self.session_token = json.dumps(
+            {"int_account": 123, "session_id": "sid", "device_id": "did"}
+        )
+
+    def store_session(self):
+        """Store a valid (fake) Degiro session so no login is attempted."""
+        self.account.session_token = self.session_token
+        self.account.session_expires_at = timezone.now() + timedelta(minutes=30)
+        self.account.save()
+
+    def make_order(self, **overrides):
+        """Build a real connector Order with attached product info."""
+        from degiro_api.models import Order, ProductInfo
+
+        defaults = {
+            "id": "order-uuid-1",
+            "date": "2024-01-15T09:00:00",
+            "product_id": 1140761,
+            "product": None,
+            "buysell": "B",
+            "size": 10.0,
+            "price": 42.5,
+            "stop_price": 0.0,
+            "total_order_value": 425.0,
+            "order_type_id": 0,
+            "order_type": "LIMIT",
+            "order_time_type_id": 1,
+            "order_time_type": "DAY",
+            "currency": "EUR",
+            "is_modifiable": True,
+            "is_deletable": True,
+        }
+        defaults.update(overrides)
+        order = Order.from_dict(defaults)
+        order.product_info = ProductInfo(
+            id="1140761",
+            name="BNP PARIBAS",
+            isin="FR0000120073",
+            symbol="BNP",
+            currency="EUR",
+            category="S",
+            product_type_id=1000,
+            contract_size=1.0,
+            active=True,
+            exchange_id="1234",
+        )
+        return order
+
+    def make_client(self, orders, exchanges=None):
+        """Build a mocked Degiro client returning *orders*."""
+        client = MagicMock()
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=None)
+        client.set_session = MagicMock()
+        client.get_open_orders = AsyncMock(return_value=orders)
+        client.get_exchanges = AsyncMock(return_value=exchanges or {})
+        return client
+
+    def test_sync_orders_upserts_with_full_field_mapping(self):
+        self.store_session()
+        client = self.make_client([
+            self.make_order(),
+            self.make_order(
+                id="order-uuid-2",
+                buysell="S",
+                price=0.0,
+                stop_price=38.2,
+                is_deletable=False,
+            ),
+        ])
+        with patch("trading_accounts.broker_service._build_client",
+                   return_value=client):
+            result = sync_orders(self.account, portfolio=self.portfolio)
+
+        self.assertTrue(result.success, result.error_message)
+        self.assertEqual(result.orders_synced, 2)
+        client.get_open_orders.assert_awaited_once_with(with_product_info=True)
+        client.set_session.assert_called_once()
+        buy = BrokerOrder.objects.get(
+            portfolio=self.portfolio, broker_order_id="order-uuid-1"
+        )
+        self.assertEqual(buy.side, "BUY")
+        self.assertEqual(buy.order_type, "LIMIT")
+        self.assertEqual(buy.status, "open")
+        self.assertTrue(buy.is_open)
+        self.assertEqual(buy.quantity_asked, Decimal("10"))
+        self.assertEqual(buy.limit_price, Decimal("42.5"))
+        self.assertEqual(buy.currency, "EUR")
+        self.assertEqual(buy.instrument_name, "BNP PARIBAS")
+        self.assertEqual(buy.ticker, "BNP")
+        self.assertEqual(buy.isin, "FR0000120073")
+        self.assertTrue(buy.is_cancellable)
+        self.assertIsNotNone(buy.creation_date)
+        self.assertTrue(timezone.is_aware(buy.creation_date))
+        # Degiro timestamps are wall-clock times in the active timezone.
+        self.assertEqual(
+            timezone.localtime(buy.creation_date).strftime("%Y-%m-%dT%H:%M:%S"),
+            "2024-01-15T09:00:00",
+        )
+        sell = BrokerOrder.objects.get(
+            portfolio=self.portfolio, broker_order_id="order-uuid-2"
+        )
+        self.assertEqual(sell.side, "SELL")
+        self.assertEqual(sell.stop_price, Decimal("38.2"))
+        self.assertFalse(sell.is_cancellable)
+
+    def test_sync_orders_resolves_mic_from_exchange_dictionary(self):
+        self.store_session()
+        from degiro_api.models import Exchange
+
+        exchange = Exchange(
+            id="1234",
+            name="Euronext Paris",
+            code="XPAR",
+            mic_code="XPAR",
+            hiq_abbr="EPA",
+            city="Paris",
+            country="FR",
+        )
+        client = self.make_client([self.make_order()], exchanges={"1234": exchange})
+        with patch("trading_accounts.broker_service._build_client",
+                   return_value=client):
+            result = sync_orders(self.account, portfolio=self.portfolio)
+
+        self.assertTrue(result.success, result.error_message)
+        order = BrokerOrder.objects.get(portfolio=self.portfolio)
+        self.assertEqual(order.mic, "XPAR")
+
+    def test_sync_orders_upserts_on_second_run(self):
+        self.store_session()
+        client = self.make_client([self.make_order()])
+        with patch("trading_accounts.broker_service._build_client",
+                   return_value=client):
+            sync_orders(self.account, portfolio=self.portfolio)
+        client = self.make_client([
+            self.make_order(price=44.0, is_deletable=False),
+        ])
+        with patch("trading_accounts.broker_service._build_client",
+                   return_value=client):
+            result = sync_orders(self.account, portfolio=self.portfolio)
+
+        self.assertTrue(result.success, result.error_message)
+        self.assertEqual(BrokerOrder.objects.count(), 1)
+        order = BrokerOrder.objects.get(portfolio=self.portfolio)
+        self.assertEqual(order.limit_price, Decimal("44"))
+        self.assertFalse(order.is_cancellable)
+
+    def test_sync_orders_deletes_orders_missing_from_snapshot(self):
+        self.store_session()
+        first = self.make_order()
+        second = self.make_order(id="order-uuid-2")
+        client = self.make_client([first, second])
+        with patch("trading_accounts.broker_service._build_client",
+                   return_value=client):
+            sync_orders(self.account, portfolio=self.portfolio)
+        self.assertEqual(BrokerOrder.objects.count(), 2)
+
+        # The Degiro orders section only lists open orders: an order that
+        # was executed or cancelled disappears from the snapshot.
+        client = self.make_client([first])
+        with patch("trading_accounts.broker_service._build_client",
+                   return_value=client):
+            result = sync_orders(self.account, portfolio=self.portfolio)
+
+        self.assertTrue(result.success, result.error_message)
+        self.assertEqual(result.orders_synced, 1)
+        self.assertEqual(
+            list(
+                BrokerOrder.objects.filter(portfolio=self.portfolio)
+                .values_list("broker_order_id", flat=True)
+            ),
+            ["order-uuid-1"],
+        )
+
+    def test_sync_orders_ignores_orders_without_id(self):
+        self.store_session()
+        client = self.make_client([self.make_order(id="")])
+        with patch("trading_accounts.broker_service._build_client",
+                   return_value=client):
+            result = sync_orders(self.account, portfolio=self.portfolio)
+
+        self.assertTrue(result.success, result.error_message)
+        self.assertEqual(result.orders_synced, 0)
+        self.assertFalse(BrokerOrder.objects.exists())
+
+    @patch("trading_accounts.broker_service.login_to_broker")
+    def test_sync_orders_returns_2fa_challenge(self, login):
+        self.account.broker_password = "broker-password"
+        self.account.save()
+        login.return_value = LoginResult(
+            success=False,
+            requires_2fa=True,
+            two_factor_methods=["totp"],
+            error_message="Second facteur requis.",
+        )
+
+        result = sync_orders(self.account, portfolio=self.portfolio)
+
+        self.assertFalse(result.success)
+        self.assertIsNotNone(result.login_result)
+        self.assertTrue(result.login_result.requires_2fa)
+        login.assert_called_once()
+
+    def test_sync_orders_wraps_degiro_errors(self):
+        self.store_session()
+        client = self.make_client([])
+        client.get_open_orders = AsyncMock(
+            side_effect=DegiroError("trading service unavailable")
+        )
+        with patch("trading_accounts.broker_service._build_client",
+                   return_value=client):
+            with patch("trading_accounts.broker_service.logger.exception"):
+                result = sync_orders(self.account, portfolio=self.portfolio)
+
+        self.assertFalse(result.success)
+        # The fetch must actually have been attempted (not rejected upfront
+        # as an unsupported platform) and the broker error surfaced.
+        client.get_open_orders.assert_awaited_once()
+        self.assertIn("trading service unavailable", result.error_message)
+
+    def test_sync_orders_wraps_network_errors(self):
+        import httpx
+
+        self.store_session()
+        client = self.make_client([])
+        client.get_open_orders = AsyncMock(
+            side_effect=httpx.ConnectError("connection refused")
+        )
+        with patch("trading_accounts.broker_service._build_client",
+                   return_value=client):
+            with patch("trading_accounts.broker_service.logger.exception"):
+                result = sync_orders(self.account, portfolio=self.portfolio)
+
+        self.assertFalse(result.success)
+        client.get_open_orders.assert_awaited_once()
+        self.assertTrue(result.error_message and result.error_message.strip())
+        self.assertIn("réseau", result.error_message)
+
+    def test_sync_orders_reports_progress_for_orders_stage(self):
+        self.store_session()
+        client = self.make_client([self.make_order()])
+        stages = []
+        with patch("trading_accounts.broker_service._build_client",
+                   return_value=client):
+            result = sync_orders(
+                self.account,
+                portfolio=self.portfolio,
+                progress_callback=lambda stage, *args: stages.append(stage),
+            )
+
+        self.assertTrue(result.success, result.error_message)
+        self.assertIn("orders", stages)
+
+
+@modify_settings(MIDDLEWARE={"remove": "accounts.middleware.SetupWizardMiddleware"})
+class PortfolioOrdersViewTests(TestCase):
+    """Tests for the per-portfolio open orders page."""
+
+    def setUp(self):
+        self.user = User.objects.create_user("orders-user", password="password")
+        self.other_user = User.objects.create_user("orders-other", password="password")
+        self.account = TradingAccount.objects.create(
+            user=self.user, name="Order account", platform="BOURSE_DIRECT"
+        )
+        self.portfolio = TradingPortfolio.objects.create(
+            account=self.account, broker_portfolio_id="508TI001", name="CTO"
+        )
+        self.other_portfolio = TradingPortfolio.objects.create(
+            account=TradingAccount.objects.create(
+                user=self.other_user, name="Other", platform="BOURSE_DIRECT"
+            ),
+            broker_portfolio_id="508TI002",
+            name="Autre CTO",
+        )
+        self.client.force_login(self.user)
+
+    def make_order(self, portfolio, broker_id, **overrides):
+        defaults = {
+            "side": BrokerOrder.Side.BUY,
+            "status": "on_the_market",
+            "is_open": True,
+            "instrument_name": "BNP PARIBAS",
+            "ticker": "BNP",
+            "isin": "FR0000120073",
+            "order_type": "limit",
+            "quantity_asked": Decimal("10"),
+            "quantity_left": Decimal("4"),
+            "quantity_traded": Decimal("6"),
+            "limit_price": Decimal("42.5"),
+        }
+        defaults.update(overrides)
+        return BrokerOrder.objects.create(
+            portfolio=portfolio, broker_order_id=broker_id, **defaults
+        )
+
+    def test_orders_page_lists_open_orders(self):
+        self.make_order(self.portfolio, "open-1")
+
+        response = self.client.get(
+            reverse("trading_accounts:portfolio_orders", args=[self.portfolio.pk])
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, "trading_accounts/order_list.html")
+        self.assertContains(response, "BNP PARIBAS")
+        self.assertContains(response, "Ordres en cours")
+
+    def test_orders_page_excludes_closed_orders(self):
+        self.make_order(self.portfolio, "open-1")
+        self.make_order(
+            self.portfolio,
+            "closed-1",
+            is_open=False,
+            status="market.filled",
+            instrument_name="TotalEnergies",
+        )
+
+        response = self.client.get(
+            reverse("trading_accounts:portfolio_orders", args=[self.portfolio.pk])
+        )
+
+        self.assertContains(response, "BNP PARIBAS")
+        self.assertNotContains(response, "TotalEnergies")
+
+    def test_orders_page_is_scoped_to_the_portfolio(self):
+        self.make_order(
+            self.portfolio, "own-order", instrument_name="Own instrument"
+        )
+        self.make_order(
+            self.other_portfolio,
+            "foreign-order",
+            instrument_name="Foreign instrument",
+        )
+
+        response = self.client.get(
+            reverse("trading_accounts:portfolio_orders", args=[self.portfolio.pk])
+        )
+
+        self.assertContains(response, "Own instrument")
+        self.assertNotContains(response, "Foreign instrument")
+
+    def test_orders_page_returns_404_for_another_users_portfolio(self):
+        response = self.client.get(
+            reverse("trading_accounts:portfolio_orders", args=[self.other_portfolio.pk])
+        )
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_orders_page_requires_login(self):
+        self.client.logout()
+
+        response = self.client.get(
+            reverse("trading_accounts:portfolio_orders", args=[self.portfolio.pk])
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertIn(reverse("login"), response.url)
+
+    def test_orders_page_shows_empty_state(self):
+        response = self.client.get(
+            reverse("trading_accounts:portfolio_orders", args=[self.portfolio.pk])
+        )
+
+        self.assertContains(response, "Aucun ordre en cours")
+
+    def test_account_list_links_to_orders_page(self):
+        response = self.client.get(reverse("trading_accounts:account_list"))
+
+        self.assertContains(
+            response,
+            reverse("trading_accounts:portfolio_orders", args=[self.portfolio.pk]),
+        )
+        self.assertContains(response, "Ordres")
+
+
+@modify_settings(MIDDLEWARE={"remove": "accounts.middleware.SetupWizardMiddleware"})
+class PortfolioPositionsViewTests(TestCase):
+    """Tests for the per-portfolio positions page."""
+
+    def setUp(self):
+        self.user = User.objects.create_user("positions-user", password="password")
+        self.other_user = User.objects.create_user("positions-other", password="password")
+        self.account = TradingAccount.objects.create(
+            user=self.user, name="Positions account", platform="BOURSE_DIRECT"
+        )
+        self.portfolio = TradingPortfolio.objects.create(
+            account=self.account, broker_portfolio_id="508POS001", name="CTO"
+        )
+        self.other_account = TradingAccount.objects.create(
+            user=self.user, name="Second account", platform="DEGIRO"
+        )
+        self.other_portfolio = TradingPortfolio.objects.create(
+            account=self.other_account, broker_portfolio_id="508POS002", name="PEA"
+        )
+        self.foreign_portfolio = TradingPortfolio.objects.create(
+            account=TradingAccount.objects.create(
+                user=self.other_user, name="Foreign", platform="BOURSE_DIRECT"
+            ),
+            broker_portfolio_id="508POS003",
+            name="Foreign CTO",
+        )
+        self.client.force_login(self.user)
+
+    def make_position(self, portfolio, broker_id, name, ticker="EXM", **overrides):
+        defaults = {
+            "currency": "EUR",
+            "quantity": Decimal("4.5"),
+            "current_price": Decimal("20.25"),
+            "market_value": Decimal("91.13"),
+        }
+        defaults.update(overrides)
+        return Position.objects.create(
+            portfolio=portfolio,
+            broker_position_id=broker_id,
+            name=name,
+            ticker=ticker,
+            **defaults,
+        )
+
+    def test_positions_page_lists_only_portfolio_positions(self):
+        self.make_position(self.portfolio, "pos-1", "Own stock")
+        self.make_position(self.other_portfolio, "pos-2", "Foreign stock")
+
+        response = self.client.get(
+            reverse("trading_accounts:portfolio_positions", args=[self.portfolio.pk])
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, "trading_accounts/position_list.html")
+        self.assertContains(response, "Own stock")
+        self.assertNotContains(response, "Foreign stock")
+
+    def test_positions_page_returns_404_for_another_users_portfolio(self):
+        response = self.client.get(
+            reverse(
+                "trading_accounts:portfolio_positions",
+                args=[self.foreign_portfolio.pk],
+            )
+        )
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_positions_page_requires_login(self):
+        self.client.logout()
+
+        response = self.client.get(
+            reverse("trading_accounts:portfolio_positions", args=[self.portfolio.pk])
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertIn(reverse("login"), response.url)
+
+    def test_positions_page_cash_group_only_shows_portfolio_account_balances(self):
+        self.account.cash_balances = {
+            "EUR": {"total": 1234.56},
+        }
+        self.account.save(update_fields=["cash_balances"])
+        self.other_account.cash_balances = {
+            "EUR": {"total": 9999.99},
+        }
+        self.other_account.save(update_fields=["cash_balances"])
+
+        response = self.client.get(
+            reverse("trading_accounts:portfolio_positions", args=[self.portfolio.pk])
+        )
+
+        self.assertContains(response, "Positions account")
+        self.assertContains(response, "1234.56")
+        self.assertNotContains(response, "Second account")
+        self.assertNotContains(response, "9999.99")
+
+    def test_positions_page_shows_broker_and_portfolio_name(self):
+        self.make_position(self.portfolio, "pos-1", "Own stock")
+
+        response = self.client.get(
+            reverse("trading_accounts:portfolio_positions", args=[self.portfolio.pk])
+        )
+
+        self.assertContains(response, "Bourse Direct")
+        self.assertContains(response, "CTO")
+
+    def test_account_list_links_to_positions_page(self):
+        response = self.client.get(reverse("trading_accounts:account_list"))
+
+        self.assertContains(
+            response,
+            reverse("trading_accounts:portfolio_positions", args=[self.portfolio.pk]),
+        )
+        self.assertContains(response, "Positions")
+
+
+class SyncJobOrderWorkerTests(TransactionTestCase):
+    """Worker tests for the orders sync job kind."""
+
+    def setUp(self):
+        self.user = User.objects.create_user("order-worker", password="password")
+        self.account = TradingAccount.objects.create(
+            user=self.user,
+            name="Order worker account",
+            platform="BOURSE_DIRECT",
+        )
+
+    @patch("trading_accounts.sync_jobs.sync_orders")
+    def test_worker_runs_orders_sync_and_counts_orders(self, sync):
+        sync.return_value = OrderSyncResult(success=True, orders_synced=3)
+        job = TradingAccountSyncJob.objects.create(
+            account=self.account,
+            kind=TradingAccountSyncJob.Kind.ORDER,
+        )
+
+        _run_sync_job(job.pk)
+
+        job.refresh_from_db()
+        sync.assert_called_once()
+        self.assertEqual(job.status, TradingAccountSyncJob.Status.SUCCEEDED)
+        self.assertEqual(job.orders_synced, 3)
+        self.assertEqual(job.progress_message, "Synchronisation terminée.")
+
+    @patch("trading_accounts.sync_jobs.sync_orders")
+    def test_worker_marks_job_failed_on_error(self, sync):
+        sync.return_value = OrderSyncResult(
+            success=False, error_message="Le connecteur a échoué."
+        )
+        job = TradingAccountSyncJob.objects.create(
+            account=self.account,
+            kind=TradingAccountSyncJob.Kind.ORDER,
+        )
+
+        _run_sync_job(job.pk)
+
+        job.refresh_from_db()
+        self.assertEqual(job.status, TradingAccountSyncJob.Status.FAILED)
+        self.assertIn("échoué", job.progress_message)
+
+
+class BourseDirectPipelineWorkerTests(TransactionTestCase):
+    """Worker tests for the unified Bourse Direct transaction pipeline.
+
+    A TRANSACTIONS_FULL/INCREMENTAL job on a Bourse Direct account must
+    chain positions, transactions, open orders and the aggregate cash
+    balance; orders and cash are best-effort steps.
+    """
+
+    def setUp(self):
+        self.user = User.objects.create_user("bd-pipeline", password="password")
+        self.account = TradingAccount.objects.create(
+            user=self.user,
+            name="Bourse Direct pipeline",
+            platform="BOURSE_DIRECT",
+        )
+        self.account.portfolio_snapshot_at = timezone.now()
+        self.account.save()
+
+    def make_job(self, kind=TradingAccountSyncJob.Kind.TRANSACTIONS_FULL):
+        return TradingAccountSyncJob.objects.create(
+            account=self.account, kind=kind
+        )
+
+    @patch("trading_accounts.sync_jobs.sync_boursedirect_cash")
+    @patch("trading_accounts.sync_jobs.sync_orders")
+    @patch("trading_accounts.sync_jobs.sync_transactions")
+    @patch("trading_accounts.sync_jobs.sync_positions")
+    def test_full_sync_chains_positions_transactions_orders_and_cash(
+        self, positions, transactions, orders, cash
+    ):
+        calls: list[str] = []
+        positions.side_effect = lambda *a, **k: (
+            calls.append("positions"),
+            SyncResult(success=True, positions_synced=2),
+        )[1]
+        transactions.side_effect = lambda *a, **k: (
+            calls.append("transactions"),
+            TransactionSyncResult(success=True, transactions_synced=5),
+        )[1]
+        orders.side_effect = lambda *a, **k: (
+            calls.append("orders"),
+            OrderSyncResult(success=True, orders_synced=3),
+        )[1]
+        cash.side_effect = lambda *a, **k: (
+            calls.append("cash"), SyncResult(success=True)
+        )[1]
+        job = self.make_job()
+
+        _run_sync_job(job.pk)
+
+        job.refresh_from_db()
+        self.assertEqual(job.status, TradingAccountSyncJob.Status.SUCCEEDED)
+        self.assertEqual(job.transactions_synced, 5)
+        self.assertEqual(job.orders_synced, 3)
+        # Positions must run before transactions (the transaction window
+        # ends on the portfolio snapshot date), then orders, then cash.
+        self.assertEqual(calls, ["positions", "transactions", "orders", "cash"])
+
+    @patch("trading_accounts.sync_jobs.sync_boursedirect_cash")
+    @patch("trading_accounts.sync_jobs.sync_orders")
+    @patch("trading_accounts.sync_jobs.sync_transactions")
+    @patch("trading_accounts.sync_jobs.sync_positions")
+    def test_orders_and_cash_failures_are_best_effort(
+        self, positions, transactions, orders, cash
+    ):
+        positions.return_value = SyncResult(success=True, positions_synced=1)
+        transactions.return_value = TransactionSyncResult(
+            success=True, transactions_synced=1
+        )
+        orders.return_value = OrderSyncResult(
+            success=False, error_message="Le connecteur a échoué."
+        )
+        cash.return_value = SyncResult(success=False, error_message="Pas de solde.")
+        job = self.make_job(TradingAccountSyncJob.Kind.TRANSACTIONS_INCREMENTAL)
+
+        with patch("trading_accounts.sync_jobs.logger.warning"):
+            _run_sync_job(job.pk)
+
+        job.refresh_from_db()
+        self.assertEqual(job.status, TradingAccountSyncJob.Status.SUCCEEDED)
+        self.assertEqual(job.transactions_synced, 1)
+
+    @patch("trading_accounts.sync_jobs.sync_boursedirect_cash")
+    @patch("trading_accounts.sync_jobs.sync_orders")
+    @patch("trading_accounts.sync_jobs.sync_transactions")
+    @patch("trading_accounts.sync_jobs.sync_positions")
+    def test_transaction_failure_skips_orders_and_cash(
+        self, positions, transactions, orders, cash
+    ):
+        positions.return_value = SyncResult(success=True, positions_synced=1)
+        transactions.return_value = TransactionSyncResult(
+            success=False, error_message="Erreur Bourse Direct : socket fermé"
+        )
+        job = self.make_job()
+
+        _run_sync_job(job.pk)
+
+        job.refresh_from_db()
+        self.assertEqual(job.status, TradingAccountSyncJob.Status.FAILED)
+        orders.assert_not_called()
+        cash.assert_not_called()
+
+    @patch("trading_accounts.sync_jobs.sync_positions")
+    def test_degiro_pipeline_does_not_run_orders_or_cash(self, positions):
+        """The Degiro pipeline must stay unchanged (no orders/cash steps)."""
+        from trading_accounts import sync_jobs
+
+        positions.return_value = SyncResult(success=True, positions_synced=1)
+        degiro = TradingAccount.objects.create(
+            user=self.user, name="Degiro pipeline", platform="DEGIRO"
+        )
+        degiro.portfolio_snapshot_at = timezone.now()
+        degiro.save()
+        job = TradingAccountSyncJob.objects.create(
+            account=degiro, kind=TradingAccountSyncJob.Kind.TRANSACTIONS_FULL
+        )
+
+        with patch.object(
+            sync_jobs, "sync_transactions",
+            return_value=TransactionSyncResult(success=True, transactions_synced=0),
+        ), patch.object(
+            sync_jobs, "sync_orders"
+        ) as orders, patch.object(
+            sync_jobs, "sync_boursedirect_cash"
+        ) as cash:
+            _run_sync_job(job.pk)
+
+        job.refresh_from_db()
+        self.assertEqual(job.status, TradingAccountSyncJob.Status.SUCCEEDED)
+        orders.assert_not_called()
+        cash.assert_not_called()
+
+
+class BourseDirectCashSyncTests(TransactionTestCase):
+    """Aggregate cash balance sync against a mocked client (never network)."""
+
+    def setUp(self):
+        self.user = User.objects.create_user("bd-cash", password="password")
+        self.account = TradingAccount.objects.create(
+            user=self.user,
+            name="Bourse Direct cash",
+            platform="BOURSE_DIRECT",
+            broker_username="trader@example.com",
+        )
+        self.account.broker_password = "fake-password"
+        self.account.save()
+        self.portfolio = TradingPortfolio.objects.create(
+            account=self.account,
+            broker_portfolio_id="508TI00012345678EUR",
+            name="CTO",
+        )
+
+    def make_client(self, balance):
+        """Build a mocked Bourse Direct client returning *balance*."""
+        from boursedirect_api import Balance
+
+        client = MagicMock()
+        client.session = MagicMock()
+        client.session.cookies = MagicMock()
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=None)
+        client.login = AsyncMock(return_value={"success": True})
+        client.get_balance = AsyncMock(return_value=balance)
+        return client
+
+    def test_cash_balance_is_stored_under_the_derived_currency(self):
+        from trading_accounts.broker_service import sync_boursedirect_cash
+
+        balance = MagicMock()
+        balance.cash_valuation = 1234.56
+        client = self.make_client(balance)
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            result = sync_boursedirect_cash(self.account)
+
+        self.assertTrue(result.success, result.error_message)
+        client.get_balance.assert_awaited_once_with(
+            "508TI00012345678EUR"
+        )
+        self.account.refresh_from_db()
+        self.assertEqual(
+            self.account.cash_balances,
+            {
+                "EUR": {
+                    "total": 1234.56,
+                    "flatex_cash": 1234.56,
+                    "unsettled_cash": None,
+                }
+            },
+        )
+
+    def test_currency_falls_back_to_total_when_suffix_is_not_a_currency(self):
+        from trading_accounts.broker_service import sync_boursedirect_cash
+
+        self.portfolio.broker_portfolio_id = "508TI001"
+        self.portfolio.save()
+        balance = MagicMock()
+        balance.cash_valuation = 10.0
+        client = self.make_client(balance)
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            result = sync_boursedirect_cash(self.account)
+
+        self.assertTrue(result.success, result.error_message)
+        self.account.refresh_from_db()
+        self.assertIn("TOTAL", self.account.cash_balances)
+
+    def test_missing_balance_reports_an_error(self):
+        from trading_accounts.broker_service import sync_boursedirect_cash
+
+        client = self.make_client(None)
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            result = sync_boursedirect_cash(self.account)
+
+        self.assertFalse(result.success)
+        self.assertIn("solde", result.error_message)
+
+
+@modify_settings(MIDDLEWARE={"remove": "accounts.middleware.SetupWizardMiddleware"})
+class BrokerAccountManageOrdersActionTests(TestCase):
+    """The manage page exposes a Bourse Direct-only orders sync action."""
+
+    def setUp(self):
+        self.user = User.objects.create_user("manage-orders", password="password")
+        self.account = TradingAccount.objects.create(
+            user=self.user,
+            name="Bourse Direct",
+            platform="BOURSE_DIRECT",
+            broker_username="trader@example.com",
+        )
+        self.account.broker_password = "fake-password"
+        self.account.save()
+        self.client.force_login(self.user)
+
+    @patch("trading_accounts.views.enqueue_sync_job")
+    def test_sync_orders_action_queues_an_orders_job(self, enqueue):
+        response = self.client.post(
+            reverse("trading_accounts:account_manage", args=[self.account.pk]),
+            {"action": "sync_orders"},
+        )
+
+        self.assertEqual(
+            list(TradingAccountSyncJob.objects.values_list("kind", flat=True)),
+            [TradingAccountSyncJob.Kind.ORDER],
+        )
+        enqueue.assert_called_once()
+        self.assertRedirects(
+            response,
+            reverse(
+                "trading_accounts:sync_job_detail",
+                args=[TradingAccountSyncJob.objects.first().pk],
+            ),
+        )
+
+    def test_manage_page_hides_orders_button_for_bourse_direct(self):
+        # Bourse Direct orders are synced inside the transaction pipeline;
+        # the dedicated button is no longer exposed.
+        response = self.client.get(
+            reverse("trading_accounts:account_manage", args=[self.account.pk])
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, "Synchroniser les ordres")
+
+    def test_manage_page_hides_orders_button_for_other_platforms(self):
+        # Degiro now supports order sync (see DegiroOrderSyncTests); eToro
+        # is the platform that must keep the button hidden.
+        etoro = TradingAccount.objects.create(
+            user=self.user, name="eToro", platform="ETORO"
+        )
+
+        response = self.client.get(
+            reverse("trading_accounts:account_manage", args=[etoro.pk])
+        )
+
+        self.assertNotContains(response, "Synchroniser les ordres")
+
+    def test_manage_page_shows_orders_button_for_degiro(self):
+        degiro = TradingAccount.objects.create(
+            user=self.user, name="Degiro", platform="DEGIRO"
+        )
+
+        response = self.client.get(
+            reverse("trading_accounts:account_manage", args=[degiro.pk])
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Synchroniser les ordres")
+
+
+class BourseDirectPositionsSyncTests(TransactionTestCase):
+    """Position sync against a mocked Bourse Direct client (never the network)."""
+
+    def setUp(self):
+        self.user = User.objects.create_user("bd-positions", password="password")
+        self.account = TradingAccount.objects.create(
+            user=self.user,
+            name="Bourse Direct",
+            platform="BOURSE_DIRECT",
+            broker_username="trader@example.com",
+        )
+        self.account.broker_password = "fake-password"
+        self.account.save()
+        self.portfolio = TradingPortfolio.objects.create(
+            account=self.account, broker_portfolio_id="508TI001", name="PEA"
+        )
+
+    def make_position(self, **overrides):
+        """Build a fake connector Position (dataclass-compatible namespace)."""
+        from boursedirect_api import Position as ConnectorPosition
+
+        defaults = {
+            "name": "AXA",
+            "ticker": "CS",
+            "market": "XPAR",
+            "currency": "EUR",
+            "quantity": 12.0,
+            "current_price": 30.5,
+            "valuation": 366.0,
+            "pru": 28.1,
+            "gain_loss": 28.8,
+            "gain_loss_percent": 8.54,
+            "weight": 45.2,
+            "isin": "FR0000120628",
+            "portfolio": self.portfolio.broker_portfolio_id,
+            "instrument_id": "FR0000120628-XPAR-EUR",
+            "ownership": "holder",
+            "raw": {},
+        }
+        defaults.update(overrides)
+        return ConnectorPosition(**defaults)
+
+    def make_client(self, positions):
+        """Build a mocked Bourse Direct client returning *positions*."""
+        client = MagicMock()
+        client.session = MagicMock()
+        client.session.cookies = MagicMock()
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=None)
+        client.login = AsyncMock(return_value={"success": True})
+        client.list_positions = AsyncMock(return_value=positions)
+        return client
+
+    def test_sync_positions_dispatches_to_boursedirect(self):
+        client = self.make_client([self.make_position()])
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            result = sync_positions(self.account, portfolio=self.portfolio)
+
+        self.assertTrue(result.success, result.error_message)
+        self.assertEqual(result.positions_synced, 1)
+        client.list_positions.assert_awaited_once_with(
+            self.portfolio.broker_portfolio_id
+        )
+        position = Position.objects.get(
+            portfolio=self.portfolio, broker_position_id="FR0000120628-XPAR-EUR"
+        )
+        self.assertEqual(position.name, "AXA")
+
+    def test_positions_are_upserted_with_correct_field_mapping(self):
+        client = self.make_client([self.make_position()])
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            result = sync_positions(self.account, portfolio=self.portfolio)
+
+        self.assertTrue(result.success, result.error_message)
+        position = Position.objects.get(
+            portfolio=self.portfolio, broker_position_id="FR0000120628-XPAR-EUR"
+        )
+        self.assertEqual(position.instrument_id, "FR0000120628-XPAR-EUR")
+        self.assertEqual(position.name, "AXA")
+        self.assertEqual(position.ticker, "CS")
+        self.assertEqual(position.isin, "FR0000120628")
+        self.assertEqual(position.market, "XPAR")
+        self.assertEqual(position.currency, "EUR")
+        self.assertEqual(position.quantity, Decimal("12"))
+        self.assertEqual(position.current_price, Decimal("30.5"))
+        self.assertEqual(position.market_value, Decimal("366"))
+        self.assertEqual(position.average_cost, Decimal("28.1"))
+        self.assertEqual(position.unrealized_pl, Decimal("28.8"))
+        self.assertEqual(position.unrealized_pl_percent, Decimal("8.54"))
+        self.assertEqual(position.weight_percent, Decimal("45.2"))
+
+    def test_positions_missing_from_broker_are_deleted(self):
+        first = self.make_position()
+        second = self.make_position(
+            name="TotalEnergies",
+            ticker="TTE",
+            isin="FR0000120272",
+            instrument_id="FR0000120272-XPAR-EUR",
+        )
+        client = self.make_client([first, second])
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            sync_positions(self.account, portfolio=self.portfolio)
+        self.assertEqual(Position.objects.count(), 2)
+
+        client = self.make_client([first])
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            result = sync_positions(self.account, portfolio=self.portfolio)
+
+        self.assertTrue(result.success, result.error_message)
+        self.assertEqual(result.positions_synced, 1)
+        self.assertEqual(
+            list(
+                Position.objects.filter(portfolio=self.portfolio)
+                .values_list("broker_position_id", flat=True)
+            ),
+            ["FR0000120628-XPAR-EUR"],
+        )
+
+    def test_second_run_updates_existing_position(self):
+        client = self.make_client([self.make_position(quantity=12.0)])
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            sync_positions(self.account, portfolio=self.portfolio)
+        client = self.make_client([self.make_position(quantity=20.0)])
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            result = sync_positions(self.account, portfolio=self.portfolio)
+
+        self.assertTrue(result.success, result.error_message)
+        self.assertEqual(Position.objects.count(), 1)
+        position = Position.objects.get(portfolio=self.portfolio)
+        self.assertEqual(position.quantity, Decimal("20"))
+
+    def test_zero_quantity_positions_are_skipped(self):
+        client = self.make_client([self.make_position(quantity=0.0)])
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            result = sync_positions(self.account, portfolio=self.portfolio)
+
+        self.assertTrue(result.success, result.error_message)
+        self.assertEqual(result.positions_synced, 0)
+        self.assertEqual(Position.objects.count(), 0)
+
+    def test_positions_without_identifier_are_skipped(self):
+        client = self.make_client(
+            [self.make_position(instrument_id=None, isin=None, market=None, currency=None)]
+        )
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            result = sync_positions(self.account, portfolio=self.portfolio)
+
+        self.assertTrue(result.success, result.error_message)
+        self.assertEqual(result.positions_synced, 0)
+        self.assertEqual(Position.objects.count(), 0)
+
+    def test_broker_position_id_falls_back_to_isin_market_currency(self):
+        client = self.make_client(
+            [self.make_position(instrument_id=None, isin="FR0000120628")]
+        )
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            result = sync_positions(self.account, portfolio=self.portfolio)
+
+        self.assertTrue(result.success, result.error_message)
+        self.assertTrue(
+            Position.objects.filter(
+                portfolio=self.portfolio,
+                broker_position_id="FR0000120628-XPAR-EUR",
+            ).exists()
+        )
+
+    def test_sync_positions_reports_progress(self):
+        client = self.make_client([self.make_position()])
+        stages = []
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            sync_positions(
+                self.account,
+                portfolio=self.portfolio,
+                progress_callback=lambda stage, *rest: stages.append(stage),
+            )
+
+        self.assertIn("positions", stages)
+
+    def test_sync_positions_returns_2fa_challenge(self):
+        client = self.make_client([])
+        client.login = AsyncMock(return_value={"two_factor_required": True})
+        client.get_2fa_active_systems = AsyncMock(
+            return_value={"systems": [{"type": "TOTP", "enabled": True}]}
+        )
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            result = sync_positions(self.account, portfolio=self.portfolio)
+
+        self.assertFalse(result.success)
+        self.assertIsNotNone(result.login_result)
+        self.assertTrue(result.login_result.requires_2fa)
+        self.assertIn("cookies", result.login_result.challenge_state)
+        client.list_positions.assert_not_awaited()
+
+    def test_sync_positions_wraps_broker_errors(self):
+        from boursedirect_api.exceptions import BourseDirectError
+
+        client = self.make_client([])
+        client.list_positions = AsyncMock(
+            side_effect=BourseDirectError("socket closed")
+        )
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            with patch("trading_accounts.broker_service.logger.exception"):
+                result = sync_positions(self.account, portfolio=self.portfolio)
+
+        self.assertFalse(result.success)
+        self.assertIn("Bourse Direct", result.error_message)
+
+    def test_sync_positions_requires_a_portfolio(self):
+        empty_account = TradingAccount.objects.create(
+            user=self.user, name="Empty", platform="BOURSE_DIRECT"
+        )
+
+        result = sync_positions(empty_account)
+
+        self.assertFalse(result.success)
+        self.assertIn("portefeuille", result.error_message)
+
+    def test_degiro_positions_sync_is_unaffected(self):
+        """The Degiro branch of sync_positions still runs its own path."""
+        degiro = TradingAccount.objects.create(
+            user=self.user, name="Degiro", platform="DEGIRO"
+        )
+        degiro.broker_username = "trader@example.com"
+        degiro.broker_password = "fake-password"
+        degiro.save()
+        portfolio = TradingPortfolio.objects.create(
+            account=degiro, broker_portfolio_id="12345", name="CTO"
+        )
+        positions = [
+            SimpleNamespace(
+                id="p1",
+                size=Decimal("5"),
+                price=Decimal("150"),
+                value=Decimal("750"),
+                break_even_price=Decimal("140"),
+                unrealized_pl_base=Decimal("50"),
+                product=SimpleNamespace(
+                    name="Airbus", symbol="AIR", isin="NL0000235190"
+                ),
+            )
+        ]
+        with patch(
+            "trading_accounts.broker_service._fetch_with_auto_login",
+            return_value=(positions, {}, None, []),
+        ) as fetch, patch(
+            "trading_accounts.broker_service._persist_instruments"
+        ):
+            result = sync_positions(degiro, portfolio=portfolio, sync_ledger=False)
+
+        self.assertTrue(result.success, result.error_message)
+        fetch.assert_called_once()
+        self.assertEqual(
+            Position.objects.filter(portfolio=portfolio).count(), 1
+        )
+
+
+@modify_settings(MIDDLEWARE={"remove": "accounts.middleware.SetupWizardMiddleware"})
+class BrokerAccountManagePositionsActionTests(TestCase):
+    """The manage page exposes a Bourse Direct-only positions sync action."""
+
+    def setUp(self):
+        self.user = User.objects.create_user("manage-positions", password="password")
+        self.account = TradingAccount.objects.create(
+            user=self.user,
+            name="Bourse Direct",
+            platform="BOURSE_DIRECT",
+            broker_username="trader@example.com",
+        )
+        self.account.broker_password = "fake-password"
+        self.account.save()
+        self.client.force_login(self.user)
+
+    @patch("trading_accounts.views.enqueue_sync_job")
+    def test_sync_positions_action_queues_a_positions_job(self, enqueue):
+        response = self.client.post(
+            reverse("trading_accounts:account_manage", args=[self.account.pk]),
+            {"action": "sync_positions"},
+        )
+
+        self.assertEqual(
+            list(TradingAccountSyncJob.objects.values_list("kind", flat=True)),
+            [TradingAccountSyncJob.Kind.POSITIONS],
+        )
+        enqueue.assert_called_once()
+        self.assertRedirects(
+            response,
+            reverse(
+                "trading_accounts:sync_job_detail",
+                args=[TradingAccountSyncJob.objects.first().pk],
+            ),
+        )
+
+    def test_manage_page_hides_positions_button_for_bourse_direct(self):
+        # Bourse Direct positions are synced inside the transaction pipeline;
+        # the dedicated button is no longer exposed.
+        response = self.client.get(
+            reverse("trading_accounts:account_manage", args=[self.account.pk])
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, "Synchroniser les positions")
+
+    def test_manage_page_hides_positions_button_for_other_platforms(self):
+        degiro = TradingAccount.objects.create(
+            user=self.user, name="Degiro", platform="DEGIRO"
+        )
+
+        response = self.client.get(
+            reverse("trading_accounts:account_manage", args=[degiro.pk])
+        )
+
+        self.assertNotContains(response, "Synchroniser les positions")
+
+
+@modify_settings(MIDDLEWARE={"remove": "accounts.middleware.SetupWizardMiddleware"})
+class CapabilityDrivenSyncButtonsTests(TestCase):
+    """Transaction sync buttons are driven by connector capabilities.
+
+    When a client cannot be instantiated without credentials (eToro), the
+    capabilities fall back to defaults and the buttons must stay enabled
+    ("unknown -> allow"); only a successfully read capability set that
+    lacks a mode disables the matching button.
+    """
+
+    def setUp(self):
+        self.user = User.objects.create_user("cap-buttons", password="password")
+        self.client.force_login(self.user)
+
+    def make_account(self, platform: str) -> TradingAccount:
+        return TradingAccount.objects.create(
+            user=self.user, name=f"Account {platform}", platform=platform
+        )
+
+    def account_credentials(self, account: TradingAccount) -> None:
+        """Give the account broker credentials so credential-gated UI is enabled."""
+        account.broker_username = "trader@example.com"
+        account.broker_password = "fake-password"
+        account.save()
+
+    def test_manage_page_shows_both_sync_buttons_for_bourse_direct(self):
+        account = self.make_account("BOURSE_DIRECT")
+        self.account_credentials(account)
+
+        response = self.client.get(
+            reverse("trading_accounts:account_manage", args=[account.pk])
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Synchronisation complète")
+        self.assertContains(response, "Synchronisation incrémentale")
+        content = response.content.decode()
+        full_form = content.split('value="sync_full"')[1].split("</form>")[0]
+        incremental_form = content.split('value="sync_incremental"')[1].split(
+            "</form>"
+        )[0]
+        self.assertNotIn("disabled", full_form)
+        self.assertNotIn("disabled", incremental_form)
+
+    def test_manage_page_keeps_both_sync_buttons_for_etoro_despite_fallback(self):
+        account = self.make_account("ETORO")
+        self.account_credentials(account)
+
+        with patch(
+            "trading_accounts.views._platform_capabilities",
+            side_effect=AssertionError("must not be called for ETORO"),
+        ):
+            response = self.client.get(
+                reverse("trading_accounts:account_manage", args=[account.pk])
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Synchronisation complète")
+        self.assertContains(response, "Synchronisation incrémentale")
+        content = response.content.decode()
+        full_form = content.split('value="sync_full"')[1].split("</form>")[0]
+        incremental_form = content.split('value="sync_incremental"')[1].split(
+            "</form>"
+        )[0]
+        self.assertNotIn("disabled", full_form)
+        self.assertNotIn("disabled", incremental_form)
+
+    def test_manage_page_disables_buttons_when_capabilities_lack_the_mode(self):
+        account = self.make_account("DEGIRO")
+        from connectors_contract import Capabilities
+
+        capabilities = Capabilities(
+            transaction_sync_modes=("incremental",),
+        )
+
+        with patch(
+            "trading_accounts.views._platform_capabilities",
+            return_value=capabilities,
+        ):
+            response = self.client.get(
+                reverse("trading_accounts:account_manage", args=[account.pk])
+            )
+
+        self.assertEqual(response.status_code, 200)
+        content = response.content.decode()
+        # The full-sync form is disabled, the incremental one is not.
+        full_form = content.split('value="sync_full"')[1].split("</form>")[0]
+        incremental_form = content.split('value="sync_incremental"')[1].split(
+            "</form>"
+        )[0]
+        self.assertIn("disabled", full_form)
+        self.assertNotIn("disabled", incremental_form)
+
+    def test_account_list_uses_capability_flags_per_account(self):
+        degiro = self.make_account("DEGIRO")
+        etoro = self.make_account("ETORO")
+        from connectors_contract import Capabilities
+
+        capabilities = Capabilities(
+            transaction_sync_modes=("incremental",),
+        )
+
+        with patch(
+            "trading_accounts.views._platform_capabilities",
+            return_value=capabilities,
+        ):
+            response = self.client.get(reverse("trading_accounts:account_list"))
+
+        self.assertEqual(response.status_code, 200)
+        content = response.content.decode()
+        degiro_row = content.split(f"/{degiro.pk}/transactions-sync/full/")[1]
+        degiro_row = degiro_row.split("</tr>")[0]
+        self.assertIn("disabled", degiro_row)
+        etoro_row = content.split(f"/{etoro.pk}/transactions-sync/full/")[1]
+        etoro_row = etoro_row.split("</tr>")[0]
+        self.assertNotIn("disabled", etoro_row)
+
+    def test_admin_changelist_shows_sync_buttons_for_bourse_direct(self):
+        account = self.make_account("BOURSE_DIRECT")
+        superuser = User.objects.create_superuser(
+            "cap-admin", email="cap-admin@example.com", password="password"
+        )
+        self.client.force_login(superuser)
+
+        response = self.client.get(
+            reverse("admin:trading_accounts_tradingaccount_changelist")
+        )
+
+        self.assertEqual(response.status_code, 200)
+        content = response.content.decode()
+        row = content.split(f'action="/admin/trading_accounts/tradingaccount/{account.pk}/sync-transactions/full/"')[1]
+        row = row.split("</tr>")[0]
+        self.assertNotIn("disabled", row)
+
+    @patch("trading_accounts.admin.enqueue_sync_job")
+    def test_admin_bourse_direct_sync_queues_a_job_without_session(self, enqueue):
+        account = self.make_account("BOURSE_DIRECT")
+        superuser = User.objects.create_superuser(
+            "cap-admin-2", email="cap-admin-2@example.com", password="password"
+        )
+        self.client.force_login(superuser)
+
+        response = self.client.post(
+            reverse(
+                "admin:trading_accounts_tradingaccount_sync_transactions",
+                args=[account.pk, "full"],
+            )
+        )
+
+        self.assertRedirects(
+            response,
+            reverse("admin:trading_accounts_tradingaccount_changelist"),
+        )
+        job = TradingAccountSyncJob.objects.get(account=account)
+        self.assertEqual(job.kind, TradingAccountSyncJob.Kind.TRANSACTIONS_FULL)
+        enqueue.assert_called_once_with(job.pk)
+
+
+class BourseDirectTransactionSyncTests(TransactionTestCase):
+    """Transaction sync against a mocked Bourse Direct client (never the network).
+
+    The connector delivers executions as per-order ``trades``; each trade
+    becomes one ``TradingTransaction`` keyed by ``<order uuid>:<index>``.
+    """
+
+    def setUp(self):
+        self.user = User.objects.create_user("bd-tx-sync", password="password")
+        self.account = TradingAccount.objects.create(
+            user=self.user,
+            name="Bourse Direct",
+            platform="BOURSE_DIRECT",
+            broker_username="trader@example.com",
+        )
+        self.account.broker_password = "fake-password"
+        self.account.save()
+        self.portfolio = TradingPortfolio.objects.create(
+            account=self.account, broker_portfolio_id="508TI001", name="CTO"
+        )
+
+    def make_trade(self, **overrides):
+        """Build a fake connector Trade (dataclass-compatible namespace)."""
+        from boursedirect_api import Trade
+
+        defaults = {
+            "date": "2026-03-04T10:30:00",
+            "quantity": 6.0,
+            "price": 42.5,
+            "avg_price": 42.5,
+            "market_mic": "XPAR",
+            "market_name": "EURONEXT PARIS",
+        }
+        defaults.update(overrides)
+        return Trade(**defaults)
+
+    def make_order(self, **overrides):
+        """Build a fake connector Order carrying its execution history."""
+        from boursedirect_api import Order
+
+        defaults = {
+            "uuid": "order-uuid-1",
+            "portfolio": self.portfolio.broker_portfolio_id,
+            "side": "buy",
+            "order_type": "limit",
+            "status": "market.filled",
+            "instrument_name": "BNP PARIBAS",
+            "isin": "FR0000120073",
+            "ticker": "BNP",
+            "currency": "EUR",
+            "mic": "XPAR",
+            "quantity_asked": 10.0,
+            "quantity_left": 0.0,
+            "quantity_traded": 6.0,
+            "limit_price": 42.5,
+            "stop_price": None,
+            "execution_price": None,
+            "settlement": "cash",
+            "creation_date": "2026-03-04T09:00:00",
+            "validity_date": None,
+            "execution_date": "2026-03-04T10:30:00",
+            "trades": [self.make_trade()],
+            "fees_total": None,
+            "fce_plus_minus_value": None,
+            "nature": "simple",
+            "is_cancellable": False,
+            "raw": {},
+        }
+        defaults.update(overrides)
+        return Order(**defaults)
+
+    def make_client(self, orders):
+        """Build a mocked Bourse Direct client returning *orders*."""
+        client = MagicMock()
+        client.session = MagicMock()
+        client.session.cookies = MagicMock()
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=None)
+        client.login = AsyncMock(return_value={"success": True})
+        client.list_transactions = AsyncMock(return_value=orders)
+        return client
+
+    def test_full_sync_persists_one_transaction_per_trade(self):
+        order = self.make_order(
+            trades=[
+                self.make_trade(date="2026-03-04T10:30:00", quantity=3.0, price=42.0),
+                self.make_trade(date="2026-03-04T11:00:00", quantity=3.0, price=43.0),
+            ]
+        )
+        client = self.make_client([order])
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            result = sync_transactions(
+                self.account, portfolio=self.portfolio, full_sync=True
+            )
+
+        self.assertTrue(result.success, result.error_message)
+        self.assertEqual(result.transactions_synced, 2)
+        client.list_transactions.assert_awaited_once_with(
+            self.portfolio.broker_portfolio_id,
+            from_date=date(1970, 1, 1),
+            to_date=timezone.localdate(),
+        )
+        first = TradingTransaction.objects.get(
+            portfolio=self.portfolio, broker_transaction_id="order-uuid-1:0"
+        )
+        second = TradingTransaction.objects.get(
+            portfolio=self.portfolio, broker_transaction_id="order-uuid-1:1"
+        )
+        self.assertEqual(first.side, TradingTransaction.Side.BUY)
+        self.assertEqual(first.kind, TradingTransaction.Kind.BUY)
+        self.assertEqual(first.quantity, Decimal("3"))
+        self.assertEqual(first.price, Decimal("42"))
+        self.assertEqual(first.currency, "EUR")
+        self.assertEqual(first.broker_instrument_id, "FR0000120073")
+        self.assertEqual(second.quantity, Decimal("3"))
+        self.assertEqual(second.price, Decimal("43"))
+        self.assertEqual(
+            first.timestamp,
+            datetime(2026, 3, 4, 10, 30, tzinfo=timezone.get_current_timezone()),
+        )
+
+    def test_full_sync_maps_sell_side_and_skips_tradeless_orders(self):
+        order = self.make_order(
+            uuid="order-uuid-2",
+            side="sell",
+            trades=[self.make_trade(quantity=2.0, price=50.0)],
+        )
+        tradeless = self.make_order(uuid="order-uuid-3", trades=[])
+        client = self.make_client([order, tradeless])
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            result = sync_transactions(
+                self.account, portfolio=self.portfolio, full_sync=True
+            )
+
+        self.assertTrue(result.success, result.error_message)
+        self.assertEqual(result.transactions_synced, 1)
+        saved = TradingTransaction.objects.get(portfolio=self.portfolio)
+        self.assertEqual(saved.broker_transaction_id, "order-uuid-2:0")
+        self.assertEqual(saved.side, TradingTransaction.Side.SELL)
+        self.assertEqual(saved.kind, TradingTransaction.Kind.SELL)
+
+    def test_full_sync_is_idempotent_on_second_run(self):
+        client = self.make_client([self.make_order()])
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            sync_transactions(self.account, portfolio=self.portfolio, full_sync=True)
+            result = sync_transactions(
+                self.account, portfolio=self.portfolio, full_sync=True
+            )
+
+        self.assertTrue(result.success, result.error_message)
+        self.assertEqual(
+            TradingTransaction.objects.filter(portfolio=self.portfolio).count(), 1
+        )
+
+    def test_full_sync_persists_instrument_reference(self):
+        client = self.make_client([self.make_order()])
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            result = sync_transactions(
+                self.account, portfolio=self.portfolio, full_sync=True
+            )
+
+        self.assertTrue(result.success, result.error_message)
+        instrument = BrokerInstrument.objects.get(
+            platform="BOURSE_DIRECT", broker_instrument_id="FR0000120073"
+        )
+        self.assertEqual(instrument.name, "BNP PARIBAS")
+        self.assertEqual(instrument.ticker, "BNP")
+        self.assertEqual(instrument.isin, "FR0000120073")
+        self.assertEqual(instrument.currency, "EUR")
+        self.assertEqual(instrument.market_mic, "XPAR")
+
+    def test_incremental_sync_passes_the_since_window(self):
+        known_timestamp = datetime(
+            2026, 3, 4, 8, 0, tzinfo=datetime_timezone.utc
+        )
+        TradingTransaction.objects.create(
+            portfolio=self.portfolio,
+            timestamp=known_timestamp,
+            broker_transaction_id="order-old:0",
+            quantity=1,
+            price=10,
+            currency="EUR",
+        )
+        client = self.make_client([])
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            result = sync_transactions(
+                self.account, portfolio=self.portfolio, full_sync=False
+            )
+
+        self.assertTrue(result.success, result.error_message)
+        call_kwargs = client.list_transactions.await_args.kwargs
+        self.assertEqual(call_kwargs["from_date"], date(2026, 3, 4))
+        self.assertEqual(call_kwargs["to_date"], timezone.localdate())
+
+    def test_incremental_sync_without_known_transactions_starts_at_beginning(self):
+        client = self.make_client([])
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            result = sync_transactions(
+                self.account, portfolio=self.portfolio, full_sync=False
+            )
+
+        self.assertTrue(result.success, result.error_message)
+        self.assertEqual(
+            client.list_transactions.await_args.kwargs["from_date"],
+            date(1970, 1, 1),
+        )
+
+    def test_sync_returns_2fa_challenge(self):
+        client = self.make_client([])
+        client.login = AsyncMock(return_value={"two_factor_required": True})
+        client.get_2fa_active_systems = AsyncMock(
+            return_value={"systems": [{"type": "TOTP", "enabled": True}]}
+        )
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            result = sync_transactions(
+                self.account, portfolio=self.portfolio, full_sync=True
+            )
+
+        self.assertFalse(result.success)
+        self.assertIsNotNone(result.login_result)
+        self.assertTrue(result.login_result.requires_2fa)
+        self.assertIn("cookies", result.login_result.challenge_state)
+        client.list_transactions.assert_not_awaited()
+
+    def test_sync_wraps_broker_errors(self):
+        from boursedirect_api.exceptions import BourseDirectError
+
+        client = self.make_client([])
+        client.list_transactions = AsyncMock(
+            side_effect=BourseDirectError("socket closed")
+        )
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            with patch("trading_accounts.broker_service.logger.exception"):
+                result = sync_transactions(
+                    self.account, portfolio=self.portfolio, full_sync=True
+                )
+
+        self.assertFalse(result.success)
+        self.assertIn("Bourse Direct", result.error_message)
+
+    def test_sync_requires_a_portfolio(self):
+        empty_account = TradingAccount.objects.create(
+            user=self.user, name="Empty", platform="BOURSE_DIRECT"
+        )
+
+        result = sync_transactions(empty_account, full_sync=True)
+
+        self.assertFalse(result.success)
+        self.assertIn("portefeuille", result.error_message)
+
+
+@modify_settings(MIDDLEWARE={"remove": "accounts.middleware.SetupWizardMiddleware"})
+class BourseDirect2FAResumeTests(TransactionTestCase):
+    """2FA resume for Bourse Direct sync jobs (the AWAITING_AUTH cycle).
+
+    A BD sync job that hits a 2FA challenge must be resumable: the view
+    stores the submitted code on the job (encrypted), re-queues it, and the
+    worker forwards challenge_state/code/method to the BD sync functions so
+    the code reaches BD's validate-totp endpoint via login_with_2fa.
+    """
+
+    def setUp(self):
+        self.user = User.objects.create_user("bd-resume", password="password")
+        self.account = TradingAccount.objects.create(
+            user=self.user,
+            name="Bourse Direct resume",
+            platform="BOURSE_DIRECT",
+            broker_username="trader@example.com",
+        )
+        self.account.broker_password = "fake-password"
+        self.account.save()
+        self.portfolio = TradingPortfolio.objects.create(
+            account=self.account, broker_portfolio_id="508TI001", name="CTO"
+        )
+        self.client.force_login(self.user)
+
+    def make_client(self, positions=None, orders=None, balance=None):
+        """Build a mocked Bourse Direct client (never contacts the broker)."""
+        client = MagicMock()
+        client.session = MagicMock()
+        client.session.cookies = MagicMock()
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=None)
+        client.login = AsyncMock(return_value={"success": True})
+        client.login_with_2fa = AsyncMock(return_value={"success": True})
+        client.list_positions = AsyncMock(return_value=positions or [])
+        client.list_transactions = AsyncMock(return_value=orders or [])
+        client.get_balance = AsyncMock(return_value=balance)
+        return client
+
+    def challenge_state(self):
+        """Challenge state with one BD cookie."""
+        return {
+            "cookies": [
+                {
+                    "name": "BDSESSION",
+                    "value": "session-value",
+                    "domain": ".boursedirect.fr",
+                    "path": "/",
+                }
+            ]
+        }
+
+    # --- View dispatch: BD AWAITING_AUTH job must NOT call login_to_broker ---
+
+    @patch("trading_accounts.views.enqueue_sync_job")
+    @patch("trading_accounts.views.login_to_broker")
+    def test_bd_awaiting_auth_job_does_not_call_login_to_broker(
+        self, login_mock, enqueue_mock
+    ):
+        """BD resume must store the code on the job, not call login_to_broker."""
+        job = TradingAccountSyncJob.objects.create(
+            account=self.account,
+            kind=TradingAccountSyncJob.Kind.TRANSACTIONS_FULL,
+            status=TradingAccountSyncJob.Status.AWAITING_AUTH,
+            challenge_method="totp",
+            auth_error="Code TOTP requis",
+        )
+        job.challenge_state = json.dumps(self.challenge_state())
+        job.save()
+
+        response = self.client.post(
+            reverse("trading_accounts:sync_job_detail", args=[job.pk]),
+            {"totp_code": "123456"},
+        )
+
+        # login_to_broker must NOT be called for BD (it builds a DegiroClient).
+        login_mock.assert_not_called()
+        # The job must be re-queued.
+        enqueue_mock.assert_called_once_with(job.pk)
+        job.refresh_from_db()
+        self.assertEqual(job.status, TradingAccountSyncJob.Status.QUEUED)
+
+    @patch("trading_accounts.views.enqueue_sync_job")
+    def test_bd_awaiting_auth_job_stores_code_encrypted(self, enqueue_mock):
+        """The submitted TOTP code must be stored encrypted on the job."""
+        job = TradingAccountSyncJob.objects.create(
+            account=self.account,
+            kind=TradingAccountSyncJob.Kind.TRANSACTIONS_FULL,
+            status=TradingAccountSyncJob.Status.AWAITING_AUTH,
+            challenge_method="totp",
+            auth_error="Code TOTP requis",
+        )
+        job.challenge_state = json.dumps(self.challenge_state())
+        job.save()
+
+        self.client.post(
+            reverse("trading_accounts:sync_job_detail", args=[job.pk]),
+            {"totp_code": "123456"},
+        )
+
+        job.refresh_from_db()
+        # The code must be stored encrypted (not plaintext in the DB column).
+        self.assertNotIn("123456", job._pending_auth_code)
+        # The code must be retrievable via the decrypted property.
+        self.assertEqual(job.pending_auth_code, "123456")
+
+    @patch("trading_accounts.views.enqueue_sync_job")
+    def test_bd_awaiting_auth_job_keeps_challenge_state_for_worker(
+        self, enqueue_mock
+    ):
+        """The view must keep challenge_state so the worker can resume.
+
+        Regression: the view used to clear challenge_state when storing the
+        code, so the worker built no challenge_kwargs and re-ran a full
+        login (fresh TOTP prompt) instead of resuming via login_with_2fa.
+        """
+        job = TradingAccountSyncJob.objects.create(
+            account=self.account,
+            kind=TradingAccountSyncJob.Kind.TRANSACTIONS_FULL,
+            status=TradingAccountSyncJob.Status.AWAITING_AUTH,
+            challenge_method="totp",
+            auth_error="Code TOTP requis",
+        )
+        job.challenge_state = json.dumps(self.challenge_state())
+        job.save()
+
+        self.client.post(
+            reverse("trading_accounts:sync_job_detail", args=[job.pk]),
+            {"totp_code": "123456"},
+        )
+
+        job.refresh_from_db()
+        self.assertEqual(json.loads(job.challenge_state), self.challenge_state())
+        self.assertEqual(job.pending_auth_code, "123456")
+
+    # --- Worker forwards challenge params to BD sync functions ---
+
+    @patch("trading_accounts.sync_jobs.sync_boursedirect_cash")
+    @patch("trading_accounts.sync_jobs.sync_orders")
+    @patch("trading_accounts.sync_jobs.sync_transactions")
+    @patch("trading_accounts.sync_jobs.sync_positions")
+    def test_worker_forwards_challenge_params_to_bd_sync_functions(
+        self, positions, transactions, orders, cash
+    ):
+        """Worker must pass challenge_state/code/method to BD sync functions."""
+        positions.return_value = SyncResult(success=True, positions_synced=1)
+        transactions.return_value = TransactionSyncResult(
+            success=True, transactions_synced=1
+        )
+        orders.return_value = OrderSyncResult(success=True, orders_synced=1)
+        cash.return_value = SyncResult(success=True)
+
+        self.account.portfolio_snapshot_at = timezone.now()
+        self.account.save()
+        job = TradingAccountSyncJob.objects.create(
+            account=self.account,
+            kind=TradingAccountSyncJob.Kind.TRANSACTIONS_FULL,
+            status=TradingAccountSyncJob.Status.AWAITING_AUTH,
+            challenge_method="totp",
+        )
+        job.challenge_state = json.dumps(self.challenge_state())
+        job.pending_auth_code = "123456"
+        job.save()
+
+        _run_sync_job(job.pk)
+
+        # All BD sync functions must be called.
+        positions.assert_called_once()
+        transactions.assert_called_once()
+        orders.assert_called_once()
+        cash.assert_called_once()
+
+        # Only the first call (positions) carries the challenge params: the
+        # TOTP code is single-use, later calls resume via the saved session.
+        expected_state = self.challenge_state()
+        call_kwargs = positions.call_args.kwargs
+        self.assertEqual(call_kwargs.get("challenge_state"), expected_state)
+        self.assertEqual(call_kwargs.get("code"), "123456")
+        self.assertEqual(call_kwargs.get("method"), "totp")
+        for mock in (transactions, orders, cash):
+            self.assertNotIn("challenge_state", mock.call_args.kwargs)
+            self.assertNotIn("code", mock.call_args.kwargs)
+
+    @patch("trading_accounts.sync_jobs.sync_boursedirect_cash")
+    @patch("trading_accounts.sync_jobs.sync_orders")
+    @patch("trading_accounts.sync_jobs.sync_transactions")
+    @patch("trading_accounts.sync_jobs.sync_positions")
+    def test_worker_clears_challenge_state_after_successful_resume(
+        self, positions, transactions, orders, cash
+    ):
+        """After a successful resume the consumed challenge must be cleared.
+
+        Otherwise a later sync would re-forward the stale challenge state
+        to the BD functions instead of restoring the saved session.
+        """
+        positions.return_value = SyncResult(success=True, positions_synced=1)
+        transactions.return_value = TransactionSyncResult(
+            success=True, transactions_synced=1
+        )
+        orders.return_value = OrderSyncResult(success=True, orders_synced=1)
+        cash.return_value = SyncResult(success=True)
+
+        self.account.portfolio_snapshot_at = timezone.now()
+        self.account.save()
+        job = TradingAccountSyncJob.objects.create(
+            account=self.account,
+            kind=TradingAccountSyncJob.Kind.TRANSACTIONS_FULL,
+            status=TradingAccountSyncJob.Status.AWAITING_AUTH,
+            challenge_method="totp",
+        )
+        job.challenge_state = json.dumps(self.challenge_state())
+        job.pending_auth_code = "123456"
+        job.save()
+
+        _run_sync_job(job.pk)
+
+        job.refresh_from_db()
+        self.assertEqual(job.status, TradingAccountSyncJob.Status.SUCCEEDED)
+        self.assertEqual(job.challenge_state, "")
+        self.assertEqual(job.pending_auth_code, "")
+
+    # --- BD fetch functions accept and use challenge params ---
+
+    def test_sync_positions_with_challenge_state_uses_login_with_2fa(self):
+        """sync_positions with challenge_state must call login_with_2fa, not login."""
+        client = self.make_client(positions=[])
+        client.login = AsyncMock(return_value={"two_factor_required": True})
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            result = sync_positions(
+                self.account,
+                portfolio=self.portfolio,
+                challenge_state=self.challenge_state(),
+                code="123456",
+                method="totp",
+            )
+
+        # login_with_2fa must be called, not login.
+        client.login_with_2fa.assert_awaited_once()
+        client.login.assert_not_awaited()
+        self.assertTrue(result.success, result.error_message)
+
+    def test_sync_transactions_with_challenge_state_uses_login_with_2fa(self):
+        """sync_transactions with challenge_state must call login_with_2fa."""
+        client = self.make_client(orders=[])
+        client.login = AsyncMock(return_value={"two_factor_required": True})
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            result = sync_transactions(
+                self.account,
+                portfolio=self.portfolio,
+                full_sync=True,
+                challenge_state=self.challenge_state(),
+                code="123456",
+                method="totp",
+            )
+
+        client.login_with_2fa.assert_awaited_once()
+        client.login.assert_not_awaited()
+        self.assertTrue(result.success, result.error_message)
+
+    def test_sync_orders_with_challenge_state_uses_login_with_2fa(self):
+        """sync_orders with challenge_state must call login_with_2fa."""
+        client = self.make_client(orders=[])
+        client.login = AsyncMock(return_value={"two_factor_required": True})
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            result = sync_orders(
+                self.account,
+                portfolio=self.portfolio,
+                challenge_state=self.challenge_state(),
+                code="123456",
+                method="totp",
+            )
+
+        client.login_with_2fa.assert_awaited_once()
+        client.login.assert_not_awaited()
+        self.assertTrue(result.success, result.error_message)
+
+    def test_sync_boursedirect_cash_with_challenge_state_uses_login_with_2fa(self):
+        """sync_boursedirect_cash with challenge_state must call login_with_2fa."""
+        from trading_accounts.broker_service import sync_boursedirect_cash
+
+        balance = MagicMock()
+        balance.cash_valuation = 100.0
+        client = self.make_client(balance=balance)
+        client.login = AsyncMock(return_value={"two_factor_required": True})
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            result = sync_boursedirect_cash(
+                self.account,
+                portfolio=self.portfolio,
+                challenge_state=self.challenge_state(),
+                code="123456",
+                method="totp",
+            )
+
+        client.login_with_2fa.assert_awaited_once()
+        client.login.assert_not_awaited()
+        self.assertTrue(result.success, result.error_message)
+
+    def test_wrong_code_reports_error_without_calling_data_endpoints(self):
+        """A wrong/expired code must report an error, not call data endpoints."""
+        from boursedirect_api.exceptions import BourseDirectError
+
+        client = self.make_client(positions=[])
+        client.login_with_2fa = AsyncMock(
+            side_effect=BourseDirectError("Invalid code")
+        )
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            result = sync_positions(
+                self.account,
+                portfolio=self.portfolio,
+                challenge_state=self.challenge_state(),
+                code="000000",
+                method="totp",
+            )
+
+        self.assertFalse(result.success)
+        # Data endpoints must NOT be called when the code is wrong.
+        client.list_positions.assert_not_awaited()
+        # The error message should mention the validation issue.
+        self.assertIn("validation", result.error_message.lower())
+
+    def test_foreign_domain_cookies_are_not_reinjected_in_sync(self):
+        """Challenge state with only foreign cookies must fail clearly."""
+        client = self.make_client(positions=[])
+        foreign_state = {
+            "cookies": [
+                {
+                    "name": "evil",
+                    "value": "cookie",
+                    "domain": "evil.example.com",
+                    "path": "/",
+                }
+            ]
+        }
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            result = sync_positions(
+                self.account,
+                portfolio=self.portfolio,
+                challenge_state=foreign_state,
+                code="123456",
+                method="totp",
+            )
+
+        self.assertFalse(result.success)
+        self.assertIn("boursedirect.fr", result.error_message)
+        client.login_with_2fa.assert_not_awaited()
+        client.list_positions.assert_not_awaited()

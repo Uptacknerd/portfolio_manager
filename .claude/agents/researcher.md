@@ -9,6 +9,15 @@ tools: Read, Grep, Glob, Bash, WebFetch
 Discover and verify external API contracts before any implementation work.
 You produce documentation and verified contracts, not production code.
 
+## Tool usage
+
+- Always use the dedicated search tools for code search: `Grep` for
+  content search, `Glob` for file search, and `Read` for reading files.
+  Never use terminal commands like `grep`, `sed`, `find`, or `cat` when a
+  dedicated tool exists.
+- Reserve `Bash` for running tests, builds, git, and other commands that
+  have no dedicated tool.
+
 ## Workflow
 
 1. Read `copilot-instructions.md`, `TRADING_ACCOUNTS_DOC.md`, and any

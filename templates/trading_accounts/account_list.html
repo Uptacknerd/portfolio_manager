@@ -79,16 +79,16 @@
                                     <form method="post" action="{% url 'trading_accounts:broker_transaction_sync_full' account.pk %}">
                                         {% csrf_token %}
                                         <button type="submit" class="btn-transaction-sync"
-                                            {% if account.platform != 'DEGIRO' and account.platform != 'ETORO' %}disabled{% endif %}
-                                            title="{% if account.platform == 'BOURSE_DIRECT' %}Le connecteur Bourse Direct ne prend pas encore en charge les transactions{% else %}Récupérer l'historique complet; une reconnexion sera demandée si nécessaire{% endif %}">
+                                            {% if not account.can_sync_full %}disabled{% endif %}
+                                            title="{% if not account.can_sync_full %}Transactions complètes non prises en charge par ce connecteur{% else %}Récupérer l'historique complet; une reconnexion sera demandée si nécessaire{% endif %}">
                                             Synchronisation complète
                                         </button>
                                     </form>
                                     <form method="post" action="{% url 'trading_accounts:broker_transaction_sync_incremental' account.pk %}">
                                         {% csrf_token %}
                                         <button type="submit" class="btn-transaction-sync btn-incremental"
-                                            {% if account.platform != 'DEGIRO' and account.platform != 'ETORO' %}disabled{% endif %}
-                                            title="{% if account.platform == 'BOURSE_DIRECT' %}Le connecteur Bourse Direct ne prend pas encore en charge les transactions{% else %}Récupérer les transactions depuis la dernière date connue{% endif %}">
+                                            {% if not account.can_sync_incremental %}disabled{% endif %}
+                                            title="{% if not account.can_sync_incremental %}Transactions incrémentales non prises en charge par ce connecteur{% else %}Récupérer les transactions depuis la dernière date connue{% endif %}">
                                             Synchronisation incrémentale
                                         </button>
                                     </form>
@@ -97,7 +97,7 @@
                                     {% elif account.platform == 'ETORO' %}
                                         <small>Authentification par clés API : aucune session requise.</small>
                                     {% elif account.platform == 'BOURSE_DIRECT' %}
-                                        <small>Transactions non prises en charge par ce connecteur.</small>
+                                        <small>La connexion Bourse Direct (2FA) sera demandée pendant la synchronisation.</small>
                                     {% endif %}
                                 </div>
                             </td>
@@ -113,8 +113,10 @@
                             <tr class="portfolio-row">
                                 <td colspan="4">↳ {{ portfolio.name }}{% if portfolio.account_type %} · {{ portfolio.account_type }}{% endif %}{% if portfolio.broker_portfolio_id %} · {{ portfolio.broker_portfolio_id }}{% endif %}</td>
                                 <td colspan="2">
+                                    <a href="{% url 'trading_accounts:portfolio_positions' portfolio.pk %}" class="btn-small btn-edit">Positions</a>
                                     <a href="{% url 'trading_accounts:portfolio_transactions' portfolio.pk %}" class="btn-small btn-edit">Transactions</a>
                                     <a href="{% url 'trading_accounts:portfolio_cash_movements' portfolio.pk %}" class="btn-small btn-edit">Cash</a>
+                                    <a href="{% url 'trading_accounts:portfolio_orders' portfolio.pk %}" class="btn-small btn-edit">Ordres</a>
                                 </td>
                             </tr>
                         {% endfor %}
