@@ -16,8 +16,14 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
 
-import httpx
+from asgiref.sync import sync_to_async
 from cryptography.fernet import InvalidToken
+from django.db import transaction
+from django.db.models import Max
+from django.utils import timezone
+from django.utils.dateparse import parse_datetime
+
+import httpx
 from degiro_api import DegiroClient
 from degiro_api.cash_classification import CashMovementKind, classify_cash_movement
 from degiro_api.exceptions import (
@@ -31,10 +37,6 @@ from degiro_api.exceptions import (
     TotpRequiredError,
 )
 from degiro_api.models import Session
-from django.db import transaction
-from django.db.models import Max
-from django.utils import timezone
-from django.utils.dateparse import parse_datetime
 
 from setup_platforms import SupportedPlatform
 
@@ -110,6 +112,96 @@ def _is_boursedirect_domain(domain: str | None) -> bool:
     return normalized == "boursedirect.fr" or normalized.endswith(".boursedirect.fr")
 
 
+async def _restore_boursedirect_session(client: Any, account: TradingAccount) -> bool:
+    """Restore and verify a previously saved Bourse Direct session.
+
+    The application owns persistence and passes the encrypted session token
+    back to the connector. When a valid session is found, the caller can skip
+    the full login + 2FA flow entirely.
+
+    Returns ``True`` when the restored session is usable. Any failure
+    (no saved session, invalid cookies, expired session) returns
+    ``False`` so the caller falls back to a fresh login. Each failure path
+    is logged at WARNING level with its reason so the sync logs reveal why
+    a TOTP prompt keeps coming back.
+    """
+    try:
+        session_token = json.loads(account.session_token) if account.session_token else None
+        restored = bool(
+            session_token and client.set_session(session_token)
+        )
+    except Exception as exc:  # noqa: BLE001 - any restore failure means "login fresh"
+        logger.warning(
+            "Bourse Direct: restauration de session impossible (%s: %s); "
+            "reconnexion complète avec 2FA.",
+            type(exc).__name__, exc,
+        )
+        return False
+    if not restored:
+        logger.warning(
+            "Bourse Direct: aucune session sauvegardée pour "
+            "%s; reconnexion complète avec 2FA.", account.broker_username
+        )
+        return False
+    # The Bourse Direct WAF refuses auth-endpoint POSTs (403) unless the
+    # fingerprint cookies are present. restore_session() only reloads the
+    # persisted cookies (BDSESSION + whatever was saved); the WAF cookies
+    # are re-established by fetching the login page, exactly like the
+    # connector's _prepare_login() does before a fresh login.
+    try:
+        await client._prepare_login()
+    except Exception as exc:  # noqa: BLE001 - WAF cookie refresh is best-effort
+        logger.warning(
+            "Bourse Direct: échec du rafraîchissement des cookies WAF "
+            "(%s: %s); vérification de session probablement refusée.",
+            type(exc).__name__, exc,
+        )
+    try:
+        result = await client.verify_session()
+    except Exception as exc:  # noqa: BLE001 - verification failure means "login fresh"
+        # Capture the response body when available: a WAF refusal (HTML) and
+        # a backend session rejection (JSON) need different follow-ups.
+        response = getattr(exc, "response", None)
+        body = ""
+        if response is not None:
+            try:
+                body = response.text[:300]
+            except Exception:  # noqa: BLE001 - body capture is best-effort
+                body = ""
+        logger.warning(
+            "Bourse Direct: vérification de session en échec (%s: %s); "
+            "corps de réponse: %r; reconnexion complète avec 2FA.",
+            type(exc).__name__, exc, body,
+        )
+        return False
+    # The real server answers a valid session with a redirect to the
+    # authenticated area (e.g. {"redirect": "/fr/page/inventaire"}), not
+    # {"valid": True} (the connector's mocked shape). A redirect to the
+    # login page — or an explicit invalid marker — means the session is
+    # dead and a fresh login is required.
+    if result.get("valid") is False or "login" in str(
+        result.get("redirect", "")
+    ).lower():
+        logger.warning(
+            "Bourse Direct: session restaurée mais rejetée par le broker "
+            "(réponse /verify: %s); reconnexion complète avec 2FA.", result
+        )
+        return False
+    logger.info("Bourse Direct: session sauvegardée restaurée et validée.")
+    return True
+
+
+async def _persist_boursedirect_session(client: Any, account: TradingAccount) -> None:
+    """Store the connector's in-memory session in the application's session field."""
+    session_token = client.export_session()
+    if not isinstance(session_token, list) or not session_token:
+        return
+    account.session_token = json.dumps(session_token)
+    await sync_to_async(account.save)(
+        update_fields=["_session_token", "updated_at"]
+    )
+
+
 async def _async_discover_boursedirect_portfolios(
     account: TradingAccount,
     challenge_state: dict[str, Any] | None = None,
@@ -120,25 +212,13 @@ async def _async_discover_boursedirect_portfolios(
     from boursedirect_api import BourseDirectClient
     from boursedirect_api.exceptions import BourseDirectError
 
-    async def skip_keyring_save() -> None:
-        # The Django account owns encrypted credentials and the app manages
-        # broker session persistence separately from the library keyring.
-        return None
-
     client = BourseDirectClient()
-    client._save_session = skip_keyring_save
-    # If the connector ever persists to the OS keyring, deposit ciphertext
-    # only: envelope-encrypt with the application master key so a raw keyring
-    # dump is useless without the key file.
-    from .encryption import decrypt_from_keyring, encrypt_for_keyring
-
-    client.set_keyring_transformer(
-        encrypt=encrypt_for_keyring, decrypt=decrypt_from_keyring
-    )
     authenticated = False
     try:
         async with client:
-            if challenge_state:
+            if not challenge_state and await _restore_boursedirect_session(client, account):
+                authenticated = True
+            elif challenge_state:
                 # Revalidate each cookie's domain before re-injection: the
                 # challenge state is encrypted, but a cookie pointing at a
                 # foreign domain must never be planted in the client.
@@ -207,6 +287,7 @@ async def _async_discover_boursedirect_portfolios(
                         ),
                     )
                 authenticated = True
+            await _persist_boursedirect_session(client, account)
             portfolios = await client.list_portfolios()
             return PortfolioDiscoveryResult(success=True, portfolios=portfolios)
     except BourseDirectError as exc:

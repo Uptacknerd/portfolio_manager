@@ -2867,6 +2867,62 @@ class BrokerLoginServiceTests(TestCase):
         self.assertFalse(self.account.has_valid_session)
 
 
+class BourseDirectSessionRestoreTests(SimpleTestCase):
+    """Session restore must accept the real /verify response shapes.
+
+    The connector mocks ``{"valid": True}``, but the real Bourse Direct
+    server answers a valid session with a redirect to the authenticated
+    area (``{"redirect": "/fr/page/inventaire"}``). Treating that as a
+    rejection forced a full re-login (and a fresh TOTP prompt) on every
+    sync even though the saved session was still usable.
+    """
+
+    def make_client(self, verify_result):
+        """Build a mocked client whose /verify returns *verify_result*."""
+        client = MagicMock()
+        client.set_session = MagicMock(return_value=True)
+        client._prepare_login = AsyncMock(return_value=None)
+        client.verify_session = AsyncMock(return_value=verify_result)
+        return client
+
+    def run_restore(self, client):
+        from .broker_service import _restore_boursedirect_session
+
+        account = SimpleNamespace(
+            broker_username="trader@example.com",
+            session_token='[{"name": "BDSESSION", "value": "token"}]',
+        )
+        return asyncio.run(_restore_boursedirect_session(client, account))
+
+    def test_redirect_response_is_accepted_as_valid(self):
+        client = self.make_client({"redirect": "/fr/page/inventaire"})
+
+        self.assertTrue(self.run_restore(client))
+        client.verify_session.assert_awaited_once()
+
+    def test_explicit_valid_true_is_accepted(self):
+        client = self.make_client({"valid": True})
+
+        self.assertTrue(self.run_restore(client))
+
+    def test_redirect_to_login_is_rejected(self):
+        client = self.make_client({"redirect": "/fr/login"})
+
+        self.assertFalse(self.run_restore(client))
+
+    def test_explicit_invalid_is_rejected(self):
+        client = self.make_client({"valid": False})
+
+        self.assertFalse(self.run_restore(client))
+
+    def test_waf_refresh_failure_does_not_block_verification(self):
+        client = self.make_client({"redirect": "/fr/page/inventaire"})
+        client._prepare_login = AsyncMock(side_effect=RuntimeError("waf down"))
+
+        self.assertTrue(self.run_restore(client))
+        client.verify_session.assert_awaited_once()
+
+
 class BourseDirectChallengeCookieTests(TransactionTestCase):
     """2FA challenge cookies must only be re-injected for Bourse Direct.
 
