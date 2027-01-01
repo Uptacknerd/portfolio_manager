@@ -5005,7 +5005,7 @@ class BourseDirectTransactionSyncTests(TransactionTestCase):
 
     def test_incremental_sync_passes_the_since_window(self):
         known_timestamp = datetime(
-            2026, 3, 4, 8, 0, tzinfo=datetime_timezone.utc
+            2026, 3, 4, 8, 0, tzinfo=UTC
         )
         TradingTransaction.objects.create(
             portfolio=self.portfolio,
