@@ -4089,19 +4089,19 @@ class BourseDirectPipelineWorkerTests(TransactionTestCase):
         self, positions, transactions, orders, cash
     ):
         calls: list[str] = []
-        positions.side_effect = lambda *a, **k: (
+        positions.side_effect = lambda *_args, **_kwargs: (
             calls.append("positions"),
             SyncResult(success=True, positions_synced=2),
         )[1]
-        transactions.side_effect = lambda *a, **k: (
+        transactions.side_effect = lambda *_args, **_kwargs: (
             calls.append("transactions"),
             TransactionSyncResult(success=True, transactions_synced=5),
         )[1]
-        orders.side_effect = lambda *a, **k: (
+        orders.side_effect = lambda *_args, **_kwargs: (
             calls.append("orders"),
             OrderSyncResult(success=True, orders_synced=3),
         )[1]
-        cash.side_effect = lambda *a, **k: (
+        cash.side_effect = lambda *_args, **_kwargs: (
             calls.append("cash"), SyncResult(success=True)
         )[1]
         job = self.make_job()
@@ -4212,8 +4212,6 @@ class BourseDirectCashSyncTests(TransactionTestCase):
 
     def make_client(self, balance):
         """Build a mocked Bourse Direct client returning *balance*."""
-        from boursedirect_api import Balance
-
         client = MagicMock()
         client.session = MagicMock()
         client.session.cookies = MagicMock()
@@ -4528,7 +4526,7 @@ class BourseDirectPositionsSyncTests(TransactionTestCase):
             sync_positions(
                 self.account,
                 portfolio=self.portfolio,
-                progress_callback=lambda stage, *rest: stages.append(stage),
+                progress_callback=lambda stage, *_args: stages.append(stage),
             )
 
         self.assertIn("positions", stages)

@@ -33,6 +33,7 @@ class SessionSettingsAdmin(admin.ModelAdmin):
                 settings.SESSION_INACTIVITY_TIMEOUT_SECONDS // 60
             ),
         }
+        context.update(extra_context or {})
         return TemplateResponse(
             request,
             "admin/accounts/session_settings/change_list.html",
