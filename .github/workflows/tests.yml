@@ -41,3 +41,7 @@ jobs:
         env:
           DJANGO_SECRET_KEY: ci-only-secret-key-not-a-real-secret
         run: uv run python manage.py test -v 2
+
+      - name: Run investing_api unit tests
+        working-directory: packages/collectors/investing_api
+        run: uv run --all-extras pytest -v
