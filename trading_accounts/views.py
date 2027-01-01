@@ -1,36 +1,45 @@
+# ruff: noqa: RUF012
 import json
 import time
 from datetime import timedelta
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import ROUND_HALF_UP, Decimal
 from importlib import import_module
 
-from django import forms
-from django.contrib.auth.decorators import login_required
-from django.shortcuts import render, redirect, get_object_or_404
-from django.views.generic import ListView, CreateView, UpdateView, DeleteView, View
-from django.contrib.auth.mixins import LoginRequiredMixin
-from django.urls import reverse, reverse_lazy
-from django.contrib import messages
-from django.core.exceptions import ValidationError
-from django.http import HttpRequest, HttpResponseBase, JsonResponse
-from django.db.models import OuterRef, Q, Subquery
-from django.utils.http import url_has_allowed_host_and_scheme
-from django.utils import timezone
 from cryptography.fernet import InvalidToken
+from django import forms
+from django.contrib import messages
+from django.contrib.auth.mixins import LoginRequiredMixin
+from django.core.exceptions import ValidationError
+from django.db.models import OuterRef, Q, Subquery
+from django.http import HttpRequest, HttpResponseBase, JsonResponse
+from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse, reverse_lazy
+from django.utils import timezone
+from django.utils.http import url_has_allowed_host_and_scheme
+from django.views.generic import CreateView, DeleteView, ListView, View
 
-from .models import (
-    BrokerInstrument, TradingAccount, TradingPortfolio, TradingTransaction,
-    TradingAccountSyncJob, Position,
+from setup_platforms import SupportedPlatform
+
+from .broker_service import (
+    LoginResult,
+    discover_boursedirect_portfolios,
+    discover_degiro_portfolios,
+    discover_etoro_portfolios,
+    login_to_broker,
+    store_boursedirect_portfolios,
+    store_degiro_portfolios,
+    store_etoro_portfolios,
 )
 from .encryption import decrypt_value, encrypt_value
-from .broker_service import (
-    LoginResult, login_to_broker,
-    discover_boursedirect_portfolios, store_boursedirect_portfolios,
-    discover_degiro_portfolios, store_degiro_portfolios,
-    discover_etoro_portfolios, store_etoro_portfolios,
+from .models import (
+    BrokerInstrument,
+    Position,
+    TradingAccount,
+    TradingAccountSyncJob,
+    TradingPortfolio,
+    TradingTransaction,
 )
 from .sync_jobs import enqueue_sync_job
-from setup_platforms import SupportedPlatform
 
 # Plateformes dont la découverte de portefeuilles est disponible.
 DISCOVERABLE_PLATFORMS = (
@@ -323,7 +332,7 @@ class AllPositionsView(LoginRequiredMixin, ListView):
                 decimals = capabilities.currency_decimal_places
                 quantum = Decimal(1).scaleb(-decimals)
 
-                def money(value):
+                def money(value, quantum=quantum, decimals=decimals):
                     if value is None:
                         return '—'
                     rounded = Decimal(str(value)).quantize(quantum, rounding=ROUND_HALF_UP)
@@ -333,7 +342,7 @@ class AllPositionsView(LoginRequiredMixin, ListView):
                     item['amount_display'] = money(item['amount'])
                 else:
                     item.quantity_display = (
-                        f'{item.quantity.quantize(Decimal("1"), rounding=ROUND_HALF_UP):.0f}'
+                        f'{item.quantity.quantize(Decimal(1), rounding=ROUND_HALF_UP):.0f}'
                         if not capabilities.fractional_positions else str(item.quantity)
                     )
                     item.current_price_display = money(item.current_price)
@@ -354,7 +363,7 @@ class CurrencyChartsView(LoginRequiredMixin, View):
         from decimal import Decimal
 
         positions = Position.objects.filter(portfolio__account__user=request.user)
-        grouped = defaultdict(lambda: {'count': 0, 'reported_value': Decimal('0'), 'valued_count': 0})
+        grouped = defaultdict(lambda: {'count': 0, 'reported_value': Decimal(0), 'valued_count': 0})
         for position in positions:
             currency = (position.currency or 'Inconnue').upper()
             grouped[currency]['count'] += 1

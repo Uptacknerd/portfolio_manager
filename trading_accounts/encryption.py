@@ -13,6 +13,7 @@ master key can decrypt stored values; if the key is lost or rotated, run
 from __future__ import annotations
 
 import base64
+import binascii
 
 from cryptography.fernet import Fernet, InvalidToken
 
@@ -82,7 +83,7 @@ def is_encrypted(value: str) -> bool:
         # Fernet tokens start with a version byte (0x80) and are base64-encoded
         decoded = base64.urlsafe_b64decode(value.encode())
         return len(decoded) > 0 and decoded[0] == 0x80
-    except Exception:
+    except (binascii.Error, ValueError):
         return False
 
 

@@ -2,8 +2,8 @@
 Django settings for portfolio project.
 """
 
-from pathlib import Path
 import os
+from pathlib import Path
 
 # Build paths inside the project
 BASE_DIR = Path(__file__).resolve().parent.parent

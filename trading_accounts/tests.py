@@ -4,13 +4,14 @@ import base64
 import json
 import os
 import tempfile
-from datetime import date, datetime, timedelta, timezone as datetime_timezone
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from cryptography.fernet import Fernet, InvalidToken
+from degiro_api.exceptions import DegiroError, SessionExpiredError
 from django.contrib import admin
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
@@ -19,10 +20,8 @@ from django.test import RequestFactory, TestCase, TransactionTestCase, modify_se
 from django.urls import reverse
 from django.utils import timezone
 
-from degiro_api.cash_classification import CashMovementKind
-from degiro_api.exceptions import DegiroError, SessionExpiredError
-
 from setup_platforms import SupportedPlatform
+
 from .admin import TradingAccountAdmin
 from .broker_service import (
     LoginResult,
@@ -554,8 +553,8 @@ class TransactionHistoryViewsTests(TestCase):
             broker_transaction_id=broker_id,
             broker_instrument_id="instrument-1",
             side=TradingTransaction.Side.BUY,
-            quantity=Decimal("1"),
-            price=Decimal("10"),
+            quantity=Decimal(1),
+            price=Decimal(10),
             currency="EUR",
         )
 
@@ -887,9 +886,9 @@ class KeyManagerTests(TestCase):
             self.assertEqual(mode & 0o777, 0o700)
 
     def test_invalid_environment_key_raises_clean_error(self):
-        with patch.dict("os.environ", {"BROKER_ENCRYPTION_KEY": "not-base64!!"}):
-            with self.assertRaises(KeyFileError):
-                get_master_key()
+        with (patch.dict("os.environ", {"BROKER_ENCRYPTION_KEY": "not-base64!!"}),
+              self.assertRaises(KeyFileError)):
+            get_master_key()
 
     def test_key_file_is_reused_on_subsequent_launches(self):
         first = load_or_create_key_file()
@@ -1382,7 +1381,7 @@ class BrokerTransactionSyncTests(TransactionTestCase):
             4,
             8,
             0,
-            tzinfo=datetime_timezone.utc,
+            tzinfo=UTC,
         )
         TradingTransaction.objects.create(
             portfolio=self.portfolio,
@@ -1521,7 +1520,7 @@ class BrokerCashMovementSyncTests(TransactionTestCase):
             change=change,
         )
 
-    def make_client(self, movements, base_currency="EUR", currency_pairs=None):
+    def make_client(self, movements, base_currency="EUR"):
         client = MagicMock()
         client.__aenter__ = AsyncMock(return_value=client)
         client.__aexit__ = AsyncMock(return_value=None)
@@ -1624,7 +1623,7 @@ class BrokerCashMovementSyncTests(TransactionTestCase):
         CashMovementRecord.objects.create(
             portfolio=self.portfolio,
             broker_movement_id="known-cash",
-            timestamp=datetime(2026, 6, 15, 8, 0, tzinfo=datetime_timezone.utc),
+            timestamp=datetime(2026, 6, 15, 8, 0, tzinfo=UTC),
             kind=CashMovementRecord.Kind.DIVIDEND,
             currency="EUR",
             amount=Decimal("12.00"),
@@ -2472,9 +2471,9 @@ class SyncJobWorkerTests(TransactionTestCase):
         original_save = TradingAccountSyncJob.save
 
         def record_stage(instance, *args, **kwargs):
-            if instance.pk == job.pk and instance.stage:
-                if not observed_stages or observed_stages[-1] != instance.stage:
-                    observed_stages.append(instance.stage)
+            if (instance.pk == job.pk and instance.stage and
+                    (not observed_stages or observed_stages[-1] != instance.stage)):
+                observed_stages.append(instance.stage)
             return original_save(instance, *args, **kwargs)
 
         with patch.object(TradingAccountSyncJob, "save", autospec=True, side_effect=record_stage):
@@ -2671,10 +2670,10 @@ class EtoroIntegrationTests(TransactionTestCase):
 
     def make_contract_transaction(self, transaction_id="tx-1"):
         from connectors_contract.models import (
-            Transaction as ContractTransaction,
             TradeSide,
             TransactionKind,
         )
+        from connectors_contract.models import Transaction as ContractTransaction
 
         return ContractTransaction(
             id=transaction_id,

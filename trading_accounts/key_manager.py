@@ -118,7 +118,7 @@ def load_or_create_key_file() -> bytes:
             ) from exc
         try:
             key = base64.urlsafe_b64decode(content.encode())
-        except Exception as exc:  # noqa: BLE001 - any decode failure is invalid
+        except Exception as exc:
             raise KeyFileError(
                 f"Invalid content in the encryption key file {path}"
             ) from exc
@@ -163,7 +163,7 @@ def get_master_key() -> bytes:
     if env_key:
         try:
             key = base64.urlsafe_b64decode(env_key.encode())
-        except Exception as exc:  # noqa: BLE001 - any decode failure is invalid
+        except Exception as exc:
             raise KeyFileError(
                 "BROKER_ENCRYPTION_KEY must be a valid base64-encoded string"
             ) from exc
