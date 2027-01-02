@@ -5440,6 +5440,7 @@ class BourseDirect2FAResumeTests(TransactionTestCase):
         client.login_with_2fa = AsyncMock(return_value={"success": True})
         client.list_positions = AsyncMock(return_value=positions or [])
         client.list_transactions = AsyncMock(return_value=orders or [])
+        client.get_cash_movements = AsyncMock(return_value=[])
         client.get_balance = AsyncMock(return_value=balance)
         return client
 
@@ -5541,21 +5542,15 @@ class BourseDirect2FAResumeTests(TransactionTestCase):
 
     # --- Worker forwards challenge params to BD sync functions ---
 
-    @patch("trading_accounts.sync_jobs.sync_boursedirect_cash")
-    @patch("trading_accounts.sync_jobs.sync_orders")
-    @patch("trading_accounts.sync_jobs.sync_transactions")
-    @patch("trading_accounts.sync_jobs.sync_positions")
-    def test_worker_forwards_challenge_params_to_bd_sync_functions(
-        self, positions, transactions, orders, cash
-    ):
-        """Worker must pass challenge_state/code/method to BD sync functions."""
-        positions.return_value = SyncResult(success=True, positions_synced=1)
-        transactions.return_value = TransactionSyncResult(
-            success=True, transactions_synced=1
+    @patch("trading_accounts.sync_jobs.sync_boursedirect_account")
+    def test_worker_forwards_challenge_params_to_bd_sync_functions(self, unified):
+        """Worker forwards the challenge to the unified BD account sync."""
+        unified.return_value = BourseDirectAccountSyncResult(
+            success=True,
+            positions_synced=1,
+            transactions_synced=1,
+            orders_synced=1,
         )
-        orders.return_value = OrderSyncResult(success=True, orders_synced=1)
-        cash.return_value = SyncResult(success=True)
-
         self.account.portfolio_snapshot_at = timezone.now()
         self.account.save()
         job = TradingAccountSyncJob.objects.create(
@@ -5570,42 +5565,21 @@ class BourseDirect2FAResumeTests(TransactionTestCase):
 
         _run_sync_job(job.pk)
 
-        # All BD sync functions must be called.
-        positions.assert_called_once()
-        transactions.assert_called_once()
-        orders.assert_called_once()
-        cash.assert_called_once()
-
-        # Only the first call (positions) carries the challenge params: the
-        # TOTP code is single-use, later calls resume via the saved session.
-        expected_state = self.challenge_state()
-        call_kwargs = positions.call_args.kwargs
-        self.assertEqual(call_kwargs.get("challenge_state"), expected_state)
+        unified.assert_called_once()
+        call_kwargs = unified.call_args.kwargs
+        self.assertEqual(call_kwargs.get("challenge_state"), self.challenge_state())
         self.assertEqual(call_kwargs.get("code"), "123456")
         self.assertEqual(call_kwargs.get("method"), "totp")
-        for mock in (transactions, orders, cash):
-            self.assertNotIn("challenge_state", mock.call_args.kwargs)
-            self.assertNotIn("code", mock.call_args.kwargs)
 
-    @patch("trading_accounts.sync_jobs.sync_boursedirect_cash")
-    @patch("trading_accounts.sync_jobs.sync_orders")
-    @patch("trading_accounts.sync_jobs.sync_transactions")
-    @patch("trading_accounts.sync_jobs.sync_positions")
-    def test_worker_clears_challenge_state_after_successful_resume(
-        self, positions, transactions, orders, cash
-    ):
-        """After a successful resume the consumed challenge must be cleared.
-
-        Otherwise a later sync would re-forward the stale challenge state
-        to the BD functions instead of restoring the saved session.
-        """
-        positions.return_value = SyncResult(success=True, positions_synced=1)
-        transactions.return_value = TransactionSyncResult(
-            success=True, transactions_synced=1
+    @patch("trading_accounts.sync_jobs.sync_boursedirect_account")
+    def test_worker_clears_challenge_state_after_successful_resume(self, unified):
+        """The consumed challenge must be cleared after a successful resume."""
+        unified.return_value = BourseDirectAccountSyncResult(
+            success=True,
+            positions_synced=1,
+            transactions_synced=1,
+            orders_synced=1,
         )
-        orders.return_value = OrderSyncResult(success=True, orders_synced=1)
-        cash.return_value = SyncResult(success=True)
-
         self.account.portfolio_snapshot_at = timezone.now()
         self.account.save()
         job = TradingAccountSyncJob.objects.create(
