@@ -4164,6 +4164,7 @@ class BourseDirectAsyncWindowTests(TransactionTestCase):
         captured = {}
 
         async def fake_fetch(account_arg, portfolios, sync_windows, to_date, **kwargs):
+            captured["account"] = account_arg
             captured["portfolios"] = portfolios
             captured["sync_windows"] = sync_windows
             return [], BourseDirectAccountSyncResult(success=True)
@@ -4175,6 +4176,7 @@ class BourseDirectAsyncWindowTests(TransactionTestCase):
             result = sync_boursedirect_account(account, full_sync=True)
 
         self.assertTrue(result.success, result.error_message)
+        self.assertEqual(captured["account"], account)
         self.assertEqual(captured["portfolios"], [portfolio])
         self.assertEqual(captured["sync_windows"], {portfolio.pk: date(1970, 1, 1)})
 
