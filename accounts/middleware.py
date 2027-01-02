@@ -9,7 +9,6 @@ from django.utils import timezone
 
 from accounts.setup_state import is_setup_needed
 
-
 SESSION_LAST_ACTIVITY_KEY = "_session_last_activity"
 
 

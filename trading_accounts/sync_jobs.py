@@ -12,11 +12,7 @@ from django.utils import timezone
 from setup_platforms import SupportedPlatform
 
 from .broker_service import (
-    OrderSyncResult,
-    SyncResult,
-    TransactionSyncResult,
     sync_boursedirect_account,
-    sync_boursedirect_cash,
     sync_orders,
     sync_positions,
     sync_transactions,

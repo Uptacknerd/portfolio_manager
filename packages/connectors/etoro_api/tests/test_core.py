@@ -2,7 +2,6 @@
 
 import uuid
 
-import httpx
 import pytest
 from connectors_contract.exceptions import (
     AuthenticationError,

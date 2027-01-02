@@ -725,7 +725,7 @@ class PortfolioCashMovementsViewTests(TestCase):
             self.portfolio,
             "cash-2",
             kind=CashMovementRecord.Kind.CASHOUT,
-            amount=Decimal("-500"),
+            amount=Decimal(-500),
         )
 
         response = self.client.get(
@@ -782,8 +782,8 @@ class PortfolioCashMovementsViewTests(TestCase):
             broker_transaction_id="tx-42",
             broker_instrument_id="instrument-1",
             side=TradingTransaction.Side.BUY,
-            quantity=Decimal("1"),
-            price=Decimal("10"),
+            quantity=Decimal(1),
+            price=Decimal(10),
             currency="EUR",
         )
         self.make_movement(
@@ -817,8 +817,8 @@ class PortfolioCashMovementsViewTests(TestCase):
             broker_transaction_id="tx-42",
             broker_instrument_id="instrument-1",
             side=TradingTransaction.Side.BUY,
-            quantity=Decimal("1"),
-            price=Decimal("10"),
+            quantity=Decimal(1),
+            price=Decimal(10),
             currency="EUR",
         )
         self.make_movement(
@@ -3296,11 +3296,10 @@ class BrokerOrderModelTests(TestCase):
             portfolio=self.portfolio, broker_order_id="dup", status="created"
         )
 
-        with self.assertRaises(IntegrityError):
-            with transaction.atomic():
-                BrokerOrder.objects.create(
-                    portfolio=self.portfolio, broker_order_id="dup", status="created"
-                )
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            BrokerOrder.objects.create(
+                portfolio=self.portfolio, broker_order_id="dup", status="created"
+            )
 
     def test_same_broker_order_id_allowed_in_different_portfolio(self):
         other_portfolio = TradingPortfolio.objects.create(
@@ -3409,9 +3408,9 @@ class BrokerOrderSyncTests(TransactionTestCase):
         self.assertEqual(open_order.ticker, "BNP")
         self.assertEqual(open_order.currency, "EUR")
         self.assertEqual(open_order.mic, "XPAR")
-        self.assertEqual(open_order.quantity_asked, Decimal("10"))
-        self.assertEqual(open_order.quantity_left, Decimal("4"))
-        self.assertEqual(open_order.quantity_traded, Decimal("6"))
+        self.assertEqual(open_order.quantity_asked, Decimal(10))
+        self.assertEqual(open_order.quantity_left, Decimal(4))
+        self.assertEqual(open_order.quantity_traded, Decimal(6))
         self.assertEqual(open_order.limit_price, Decimal("42.5"))
         self.assertIsNone(open_order.stop_price)
         self.assertEqual(open_order.settlement, "cash")
@@ -3610,7 +3609,7 @@ class DegiroOrderSyncTests(TransactionTestCase):
         self.assertEqual(buy.order_type, "LIMIT")
         self.assertEqual(buy.status, "open")
         self.assertTrue(buy.is_open)
-        self.assertEqual(buy.quantity_asked, Decimal("10"))
+        self.assertEqual(buy.quantity_asked, Decimal(10))
         self.assertEqual(buy.limit_price, Decimal("42.5"))
         self.assertEqual(buy.currency, "EUR")
         self.assertEqual(buy.instrument_name, "BNP PARIBAS")
@@ -3669,7 +3668,7 @@ class DegiroOrderSyncTests(TransactionTestCase):
         self.assertTrue(result.success, result.error_message)
         self.assertEqual(BrokerOrder.objects.count(), 1)
         order = BrokerOrder.objects.get(portfolio=self.portfolio)
-        self.assertEqual(order.limit_price, Decimal("44"))
+        self.assertEqual(order.limit_price, Decimal(44))
         self.assertFalse(order.is_cancellable)
 
     def test_sync_orders_deletes_orders_missing_from_snapshot(self):
@@ -3810,9 +3809,9 @@ class PortfolioOrdersViewTests(TestCase):
             "ticker": "BNP",
             "isin": "FR0000120073",
             "order_type": "limit",
-            "quantity_asked": Decimal("10"),
-            "quantity_left": Decimal("4"),
-            "quantity_traded": Decimal("6"),
+            "quantity_asked": Decimal(10),
+            "quantity_left": Decimal(4),
+            "quantity_traded": Decimal(6),
             "limit_price": Decimal("42.5"),
         }
         defaults.update(overrides)
@@ -4285,6 +4284,7 @@ class BourseDirectUnifiedAccountSyncTests(TransactionTestCase):
 
     def test_unified_sync_persists_all_portfolio_data(self):
         from boursedirect_api import PortfolioSnapshot
+
         from trading_accounts.broker_service import sync_boursedirect_account
 
         position = SimpleNamespace(
@@ -4294,13 +4294,13 @@ class BourseDirectUnifiedAccountSyncTests(TransactionTestCase):
             ticker="BNP",
             market="XPAR",
             currency="EUR",
-            quantity=Decimal("2"),
-            current_price=Decimal("42"),
-            valuation=Decimal("84"),
-            pru=Decimal("40"),
-            gain_loss=Decimal("4"),
-            gain_loss_percent=Decimal("5"),
-            weight=Decimal("10"),
+            quantity=Decimal(2),
+            current_price=Decimal(42),
+            valuation=Decimal(84),
+            pru=Decimal(40),
+            gain_loss=Decimal(4),
+            gain_loss_percent=Decimal(5),
+            weight=Decimal(10),
         )
         trade = SimpleNamespace(
             date="2026-03-04T10:30:00",
@@ -4317,12 +4317,12 @@ class BourseDirectUnifiedAccountSyncTests(TransactionTestCase):
             ticker="BNP",
             currency="EUR",
             mic="XPAR",
-            quantity_asked=Decimal("2"),
-            quantity_left=Decimal("0"),
-            quantity_traded=Decimal("2"),
-            limit_price=Decimal("42"),
+            quantity_asked=Decimal(2),
+            quantity_left=Decimal(0),
+            quantity_traded=Decimal(2),
+            limit_price=Decimal(42),
             stop_price=None,
-            execution_price=Decimal("42"),
+            execution_price=Decimal(42),
             settlement="cash",
             creation_date=None,
             validity_date=None,
@@ -4428,6 +4428,7 @@ class BourseDirectAccountHistoryTransactionSyncTests(TransactionTestCase):
 
     def test_persist_account_history_trade(self):
         from boursedirect_api import AccountHistoryKind, AccountHistoryMovement
+
         from trading_accounts.broker_service import (
             _persist_boursedirect_account_history_trades,
         )
@@ -4440,7 +4441,7 @@ class BourseDirectAccountHistoryTransactionSyncTests(TransactionTestCase):
             label="SOITEC",
             operation="ACHAT COMPTANT",
             instrument_id="E:SOI",
-            quantity=Decimal("3"),
+            quantity=Decimal(3),
             price=Decimal("111.85"),
             amount=Decimal("-336.54"),
             kind=AccountHistoryKind.TRADE,
@@ -4520,6 +4521,7 @@ class BourseDirectCashSyncTests(TransactionTestCase):
 
     def test_account_history_cash_movements_are_persisted_without_trades(self):
         from boursedirect_api import AccountHistoryKind, AccountHistoryMovement
+
         from trading_accounts.broker_service import sync_boursedirect_cash
 
         balance = MagicMock()
@@ -4546,7 +4548,7 @@ class BourseDirectCashSyncTests(TransactionTestCase):
             label="COCA-COLA",
             operation="VENTE ETRANGER",
             instrument_id="COKE",
-            quantity=Decimal("-8"),
+            quantity=Decimal(-8),
             price=Decimal("188.9357"),
             amount=Decimal("1502.98"),
             kind=AccountHistoryKind.TRADE,
@@ -4750,9 +4752,9 @@ class BourseDirectPositionsSyncTests(TransactionTestCase):
         self.assertEqual(position.isin, "FR0000120628")
         self.assertEqual(position.market, "XPAR")
         self.assertEqual(position.currency, "EUR")
-        self.assertEqual(position.quantity, Decimal("12"))
+        self.assertEqual(position.quantity, Decimal(12))
         self.assertEqual(position.current_price, Decimal("30.5"))
-        self.assertEqual(position.market_value, Decimal("366"))
+        self.assertEqual(position.market_value, Decimal(366))
         self.assertEqual(position.average_cost, Decimal("28.1"))
         self.assertEqual(position.unrealized_pl, Decimal("28.8"))
         self.assertEqual(position.unrealized_pl_percent, Decimal("8.54"))
@@ -4796,7 +4798,7 @@ class BourseDirectPositionsSyncTests(TransactionTestCase):
         self.assertTrue(result.success, result.error_message)
         self.assertEqual(Position.objects.count(), 1)
         position = Position.objects.get(portfolio=self.portfolio)
-        self.assertEqual(position.quantity, Decimal("20"))
+        self.assertEqual(position.quantity, Decimal(20))
 
     def test_zero_quantity_positions_are_skipped(self):
         client = self.make_client([self.make_position(quantity=0.0)])
@@ -4904,11 +4906,11 @@ class BourseDirectPositionsSyncTests(TransactionTestCase):
         positions = [
             SimpleNamespace(
                 id="p1",
-                size=Decimal("5"),
-                price=Decimal("150"),
-                value=Decimal("750"),
-                break_even_price=Decimal("140"),
-                unrealized_pl_base=Decimal("50"),
+                size=Decimal(5),
+                price=Decimal(150),
+                value=Decimal(750),
+                break_even_price=Decimal(140),
+                unrealized_pl_base=Decimal(50),
                 product=SimpleNamespace(
                     name="Airbus", symbol="AIR", isin="NL0000235190"
                 ),
@@ -5257,12 +5259,12 @@ class BourseDirectTransactionSyncTests(TransactionTestCase):
         )
         self.assertEqual(first.side, TradingTransaction.Side.BUY)
         self.assertEqual(first.kind, TradingTransaction.Kind.BUY)
-        self.assertEqual(first.quantity, Decimal("3"))
-        self.assertEqual(first.price, Decimal("42"))
+        self.assertEqual(first.quantity, Decimal(3))
+        self.assertEqual(first.price, Decimal(42))
         self.assertEqual(first.currency, "EUR")
         self.assertEqual(first.broker_instrument_id, "FR0000120073")
-        self.assertEqual(second.quantity, Decimal("3"))
-        self.assertEqual(second.price, Decimal("43"))
+        self.assertEqual(second.quantity, Decimal(3))
+        self.assertEqual(second.price, Decimal(43))
         self.assertEqual(
             first.timestamp,
             datetime(2026, 3, 4, 10, 30, tzinfo=timezone.get_current_timezone()),

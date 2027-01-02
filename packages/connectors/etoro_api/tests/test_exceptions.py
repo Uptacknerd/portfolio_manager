@@ -1,6 +1,5 @@
 """Tests for the eToro exception hierarchy and contract roots."""
 
-import connectors_contract
 from connectors_contract.exceptions import (
     AuthenticationError,
     ConnectorDataError,

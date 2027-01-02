@@ -16,14 +16,9 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+import httpx
 from asgiref.sync import sync_to_async
 from cryptography.fernet import InvalidToken
-from django.db import transaction
-from django.db.models import Max
-from django.utils import timezone
-from django.utils.dateparse import parse_datetime
-
-import httpx
 from degiro_api import DegiroClient
 from degiro_api.cash_classification import CashMovementKind, classify_cash_movement
 from degiro_api.exceptions import (
@@ -37,6 +32,10 @@ from degiro_api.exceptions import (
     TotpRequiredError,
 )
 from degiro_api.models import Session
+from django.db import transaction
+from django.db.models import Max
+from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 
 from setup_platforms import SupportedPlatform
 
@@ -1951,7 +1950,7 @@ async def _async_fetch_boursedirect_transactions(
                 else f"Erreur Bourse Direct : {exc}"
             ),
         )
-    except Exception as exc:  # noqa: BLE001 - broker/network failures are shown in UI
+    except Exception as exc:
         logger.exception("Bourse Direct transaction sync failed")
         return None, [], TransactionSyncResult(
             success=False, error_message=f"Erreur Bourse Direct : {exc}"
@@ -2340,7 +2339,7 @@ async def _async_fetch_boursedirect_orders(
                 else f"Erreur Bourse Direct : {exc}"
             ),
         )
-    except Exception as exc:  # noqa: BLE001 - broker/network failures are shown in UI
+    except Exception as exc:
         logger.exception("Bourse Direct order sync failed")
         return None, OrderSyncResult(
             success=False, error_message=f"Erreur Bourse Direct : {exc}"
@@ -2663,7 +2662,7 @@ async def _async_fetch_boursedirect_positions(
                 else f"Erreur Bourse Direct : {exc}"
             ),
         )
-    except Exception as exc:  # noqa: BLE001 - broker/network failures are shown in UI
+    except Exception as exc:
         logger.exception("Bourse Direct positions sync failed")
         return None, SyncResult(
             success=False, error_message=f"Erreur Bourse Direct : {exc}"
@@ -2950,7 +2949,7 @@ async def _async_fetch_boursedirect_balance(
                 else f"Erreur Bourse Direct : {exc}"
             ),
         )
-    except Exception as exc:  # noqa: BLE001 - broker/network failures are shown in UI
+    except Exception as exc:
         logger.exception("Bourse Direct balance fetch failed")
         return None, [], SyncResult(
             success=False, error_message=f"Erreur Bourse Direct : {exc}"
@@ -3145,7 +3144,7 @@ async def _async_fetch_boursedirect_account_data(
                 else f"Erreur Bourse Direct : {exc}"
             ),
         )
-    except Exception as exc:  # noqa: BLE001 - broker/network failures are shown in UI
+    except Exception as exc:
         logger.exception("Bourse Direct account sync failed")
         return [], BourseDirectAccountSyncResult(
             success=False,

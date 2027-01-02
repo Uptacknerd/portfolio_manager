@@ -30,7 +30,6 @@ from .conftest import (
 
 def route_mock(mock, routes):
     """Make mock_request dispatch on the URL path substring."""
-    from unittest.mock import AsyncMock
 
     async def handler(method, url, **kwargs):
         for path, response in routes.items():

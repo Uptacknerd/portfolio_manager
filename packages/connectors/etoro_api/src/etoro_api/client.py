@@ -17,7 +17,7 @@ Endpoints used (official eToro Public API, ``https://public-api.etoro.com``):
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from typing import Any
 
 from connectors_contract import (
@@ -25,7 +25,6 @@ from connectors_contract import (
     CashBalance,
     Capabilities,
     LoginOutcome,
-    LoginStatus,
     PortfolioValuePoint,
     Position,
     TradeSide,
