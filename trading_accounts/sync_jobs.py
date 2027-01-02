@@ -15,6 +15,7 @@ from .broker_service import (
     OrderSyncResult,
     SyncResult,
     TransactionSyncResult,
+    sync_boursedirect_account,
     sync_boursedirect_cash,
     sync_orders,
     sync_positions,
@@ -129,60 +130,47 @@ def _run_sync_job(job_id: int) -> None:
             job.stage = TradingAccountSyncJob.Stage.POSITIONS
             job.progress_message = "Récupération des positions…"
             job.save(update_fields=["stage", "progress_message", "updated_at"])
-            portfolio_result = sync_positions(
-                job.account,
-                sync_ledger=False,
-                progress_callback=_make_progress_reporter(job),
-                **challenge_kwargs,
-            )
-            if not portfolio_result.success:
-                result = portfolio_result
-            else:
-                # Le code de validation est à usage unique : la reprise 2FA
-                # l'a consommé. Les appels suivants doivent reprendre via la
-                # session sauvegardée (persistée par la reprise réussie), pas
-                # retransmettre le même code (403 sur validate-totp).
-                challenge_kwargs = {}
-                result = sync_transactions(
+            if job.account.platform == SupportedPlatform.BOURSE_DIRECT.code:
+                portfolio_result = None
+                result = sync_boursedirect_account(
                     job.account,
                     full_sync=(job.kind == TradingAccountSyncJob.Kind.TRANSACTIONS_FULL),
-                    to_date=job.account.portfolio_snapshot_at.date(),
+                    to_date=(
+                        job.account.portfolio_snapshot_at.date()
+                        if job.account.portfolio_snapshot_at
+                        else timezone.localdate()
+                    ),
                     progress_callback=_make_progress_reporter(job),
                     **challenge_kwargs,
                 )
-            if result.success and (
-                job.account.platform == SupportedPlatform.BOURSE_DIRECT.code
-            ):
-                # Bourse Direct has no dedicated orders/positions buttons: the
-                # transaction sync is the single entry point and must chain the
-                # remaining steps (open orders, then aggregate cash balance).
-                # Orders and cash are best-effort: a failure is logged and the
-                # job still succeeds, because transactions and positions — the
-                # correlated core data — are already persisted.
-                orders_result = sync_orders(
-                    job.account,
-                    progress_callback=_make_progress_reporter(job),
-                    **challenge_kwargs,
-                )
-                if orders_result.success:
-                    job.orders_synced = orders_result.orders_synced
-                    job.save(update_fields=["orders_synced", "updated_at"])
-                else:
-                    logger.warning(
-                        "Bourse Direct orders step failed for job %s: %s",
-                        job.pk,
-                        orders_result.error_message,
+                if result.success:
+                    job.positions_synced = result.positions_synced
+                    job.orders_synced = result.orders_synced
+                    job.save(
+                        update_fields=[
+                            "positions_synced",
+                            "orders_synced",
+                            "updated_at",
+                        ]
                     )
-                cash_result = sync_boursedirect_cash(
+                portfolio_result = result
+            else:
+                portfolio_result = sync_positions(
                     job.account,
+                    sync_ledger=False,
                     progress_callback=_make_progress_reporter(job),
                     **challenge_kwargs,
                 )
-                if not cash_result.success:
-                    logger.warning(
-                        "Bourse Direct cash step failed for job %s: %s",
-                        job.pk,
-                        cash_result.error_message,
+                if not portfolio_result.success:
+                    result = portfolio_result
+                else:
+                    challenge_kwargs = {}
+                    result = sync_transactions(
+                        job.account,
+                        full_sync=(job.kind == TradingAccountSyncJob.Kind.TRANSACTIONS_FULL),
+                        to_date=job.account.portfolio_snapshot_at.date(),
+                        progress_callback=_make_progress_reporter(job),
+                        **challenge_kwargs,
                     )
             count_field = "transactions_synced"
             result_count = getattr(result, "transactions_synced", 0)

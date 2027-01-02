@@ -31,6 +31,7 @@ from setup_platforms import SupportedPlatform
 
 from .admin import TradingAccountAdmin
 from .broker_service import (
+    BourseDirectAccountSyncResult,
     LoginResult,
     OrderSyncResult,
     PortfolioDiscoveryResult,
@@ -4060,12 +4061,7 @@ class SyncJobOrderWorkerTests(TransactionTestCase):
 
 
 class BourseDirectPipelineWorkerTests(TransactionTestCase):
-    """Worker tests for the unified Bourse Direct transaction pipeline.
-
-    A TRANSACTIONS_FULL/INCREMENTAL job on a Bourse Direct account must
-    chain positions, transactions, open orders and the aggregate cash
-    balance; orders and cash are best-effort steps.
-    """
+    """Worker tests for the unified Bourse Direct account pipeline."""
 
     def setUp(self):
         self.user = User.objects.create_user("bd-pipeline", password="password")
@@ -4082,29 +4078,14 @@ class BourseDirectPipelineWorkerTests(TransactionTestCase):
             account=self.account, kind=kind
         )
 
-    @patch("trading_accounts.sync_jobs.sync_boursedirect_cash")
-    @patch("trading_accounts.sync_jobs.sync_orders")
-    @patch("trading_accounts.sync_jobs.sync_transactions")
-    @patch("trading_accounts.sync_jobs.sync_positions")
-    def test_full_sync_chains_positions_transactions_orders_and_cash(
-        self, positions, transactions, orders, cash
-    ):
-        calls: list[str] = []
-        positions.side_effect = lambda *_args, **_kwargs: (
-            calls.append("positions"),
-            SyncResult(success=True, positions_synced=2),
-        )[1]
-        transactions.side_effect = lambda *_args, **_kwargs: (
-            calls.append("transactions"),
-            TransactionSyncResult(success=True, transactions_synced=5),
-        )[1]
-        orders.side_effect = lambda *_args, **_kwargs: (
-            calls.append("orders"),
-            OrderSyncResult(success=True, orders_synced=3),
-        )[1]
-        cash.side_effect = lambda *_args, **_kwargs: (
-            calls.append("cash"), SyncResult(success=True)
-        )[1]
+    @patch("trading_accounts.sync_jobs.sync_boursedirect_account")
+    def test_full_sync_uses_one_unified_bourse_direct_pipeline(self, unified):
+        unified.return_value = BourseDirectAccountSyncResult(
+            success=True,
+            positions_synced=2,
+            transactions_synced=5,
+            orders_synced=3,
+        )
         job = self.make_job()
 
         _run_sync_job(job.pk)
@@ -4113,53 +4094,20 @@ class BourseDirectPipelineWorkerTests(TransactionTestCase):
         self.assertEqual(job.status, TradingAccountSyncJob.Status.SUCCEEDED)
         self.assertEqual(job.transactions_synced, 5)
         self.assertEqual(job.orders_synced, 3)
-        # Positions must run before transactions (the transaction window
-        # ends on the portfolio snapshot date), then orders, then cash.
-        self.assertEqual(calls, ["positions", "transactions", "orders", "cash"])
+        unified.assert_called_once()
 
-    @patch("trading_accounts.sync_jobs.sync_boursedirect_cash")
-    @patch("trading_accounts.sync_jobs.sync_orders")
-    @patch("trading_accounts.sync_jobs.sync_transactions")
-    @patch("trading_accounts.sync_jobs.sync_positions")
-    def test_orders_and_cash_failures_are_best_effort(
-        self, positions, transactions, orders, cash
-    ):
-        positions.return_value = SyncResult(success=True, positions_synced=1)
-        transactions.return_value = TransactionSyncResult(
-            success=True, transactions_synced=1
+    @patch("trading_accounts.sync_jobs.sync_boursedirect_account")
+    def test_unified_pipeline_failure_marks_the_job_failed(self, unified):
+        unified.return_value = BourseDirectAccountSyncResult(
+            success=False,
+            error_message="Le connecteur a échoué.",
         )
-        orders.return_value = OrderSyncResult(
-            success=False, error_message="Le connecteur a échoué."
-        )
-        cash.return_value = SyncResult(success=False, error_message="Pas de solde.")
         job = self.make_job(TradingAccountSyncJob.Kind.TRANSACTIONS_INCREMENTAL)
-
-        with patch("trading_accounts.sync_jobs.logger.warning"):
-            _run_sync_job(job.pk)
-
-        job.refresh_from_db()
-        self.assertEqual(job.status, TradingAccountSyncJob.Status.SUCCEEDED)
-        self.assertEqual(job.transactions_synced, 1)
-
-    @patch("trading_accounts.sync_jobs.sync_boursedirect_cash")
-    @patch("trading_accounts.sync_jobs.sync_orders")
-    @patch("trading_accounts.sync_jobs.sync_transactions")
-    @patch("trading_accounts.sync_jobs.sync_positions")
-    def test_transaction_failure_skips_orders_and_cash(
-        self, positions, transactions, orders, cash
-    ):
-        positions.return_value = SyncResult(success=True, positions_synced=1)
-        transactions.return_value = TransactionSyncResult(
-            success=False, error_message="Erreur Bourse Direct : socket fermé"
-        )
-        job = self.make_job()
 
         _run_sync_job(job.pk)
 
         job.refresh_from_db()
         self.assertEqual(job.status, TradingAccountSyncJob.Status.FAILED)
-        orders.assert_not_called()
-        cash.assert_not_called()
 
     @patch("trading_accounts.sync_jobs.sync_positions")
     def test_degiro_pipeline_does_not_run_orders_or_cash(self, positions):
@@ -4190,6 +4138,109 @@ class BourseDirectPipelineWorkerTests(TransactionTestCase):
         self.assertEqual(job.status, TradingAccountSyncJob.Status.SUCCEEDED)
         orders.assert_not_called()
         cash.assert_not_called()
+
+
+class BourseDirectUnifiedAccountSyncTests(TransactionTestCase):
+    """Unified Bourse Direct sync persists one account snapshot per portfolio."""
+
+    def setUp(self):
+        self.user = User.objects.create_user("bd-unified", password="password")
+        self.account = TradingAccount.objects.create(
+            user=self.user,
+            name="Bourse Direct unified",
+            platform="BOURSE_DIRECT",
+            broker_username="trader@example.com",
+        )
+        self.first = TradingPortfolio.objects.create(
+            account=self.account,
+            broker_portfolio_id="508TI00012345678EUR",
+            name="PEA",
+            is_active=True,
+        )
+        self.second = TradingPortfolio.objects.create(
+            account=self.account,
+            broker_portfolio_id="508TI00087654321EUR",
+            name="CTO",
+            is_active=True,
+        )
+
+    def test_unified_sync_persists_all_portfolio_data(self):
+        from boursedirect_api import PortfolioSnapshot
+        from trading_accounts.broker_service import sync_boursedirect_account
+
+        position = SimpleNamespace(
+            instrument_id="FR0000120073-XPAR-EUR",
+            isin="FR0000120073",
+            name="BNP",
+            ticker="BNP",
+            market="XPAR",
+            currency="EUR",
+            quantity=Decimal("2"),
+            current_price=Decimal("42"),
+            valuation=Decimal("84"),
+            pru=Decimal("40"),
+            gain_loss=Decimal("4"),
+            gain_loss_percent=Decimal("5"),
+            weight=Decimal("10"),
+        )
+        trade = SimpleNamespace(
+            date="2026-03-04T10:30:00",
+            quantity=2,
+            price=42,
+        )
+        order = SimpleNamespace(
+            uuid="order-1",
+            side="buy",
+            order_type="limit",
+            status="market.filled",
+            instrument_name="BNP",
+            isin="FR0000120073",
+            ticker="BNP",
+            currency="EUR",
+            mic="XPAR",
+            quantity_asked=Decimal("2"),
+            quantity_left=Decimal("0"),
+            quantity_traded=Decimal("2"),
+            limit_price=Decimal("42"),
+            stop_price=None,
+            execution_price=Decimal("42"),
+            settlement="cash",
+            creation_date=None,
+            validity_date=None,
+            execution_date=None,
+            is_cancellable=False,
+            trades=[trade],
+        )
+        balance = SimpleNamespace(
+            cash_valuation=1832.26,
+        )
+        snapshot = PortfolioSnapshot(
+            positions=[position],
+            orders=[order],
+            balance=balance,
+        )
+        data = [
+            (self.first, snapshot, []),
+            (self.second, PortfolioSnapshot([], [], None), []),
+        ]
+
+        with patch(
+            "trading_accounts.broker_service._async_fetch_boursedirect_account_data",
+            return_value=(data, BourseDirectAccountSyncResult(success=True)),
+        ):
+            result = sync_boursedirect_account(self.account, full_sync=True)
+
+        self.assertTrue(result.success, result.error_message)
+        self.assertEqual(result.positions_synced, 1)
+        self.assertEqual(result.orders_synced, 1)
+        self.assertEqual(result.transactions_synced, 1)
+        self.assertEqual(
+            TradingTransaction.objects.filter(portfolio=self.first).count(),
+            1,
+        )
+        self.assertEqual(Position.objects.filter(portfolio=self.first).count(), 1)
+        self.assertEqual(BrokerOrder.objects.filter(portfolio=self.first).count(), 1)
+        self.assertEqual(self.account.cash_balances.get("EUR", {}).get("total"), 1832.26)
 
 
 class BourseDirectAllPortfolioTransactionSyncTests(TransactionTestCase):
