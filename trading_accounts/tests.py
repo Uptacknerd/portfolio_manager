@@ -3377,6 +3377,7 @@ class BrokerOrderSyncTests(TransactionTestCase):
         client.__aexit__ = AsyncMock(return_value=None)
         client.login = AsyncMock(return_value={"success": True})
         client.list_transactions = AsyncMock(return_value=orders)
+        client.get_cash_movements = AsyncMock(return_value=[])
         return client
 
     def test_sync_orders_upserts_open_and_closed_orders(self):
@@ -4191,6 +4192,105 @@ class BourseDirectPipelineWorkerTests(TransactionTestCase):
         cash.assert_not_called()
 
 
+class BourseDirectAllPortfolioTransactionSyncTests(TransactionTestCase):
+    """Bourse Direct account sync covers every active portfolio."""
+
+    def setUp(self):
+        self.user = User.objects.create_user("bd-all-portfolios", password="password")
+        self.account = TradingAccount.objects.create(
+            user=self.user,
+            name="Bourse Direct",
+            platform="BOURSE_DIRECT",
+            broker_username="trader@example.com",
+        )
+        self.first = TradingPortfolio.objects.create(
+            account=self.account,
+            broker_portfolio_id="508TI00012345678EUR",
+            name="PEA",
+            is_active=True,
+        )
+        self.second = TradingPortfolio.objects.create(
+            account=self.account,
+            broker_portfolio_id="508TI00087654321EUR",
+            name="CTO",
+            is_active=True,
+        )
+
+    def test_account_sync_synchronizes_every_active_portfolio(self):
+        from trading_accounts.broker_service import sync_transactions
+
+        calls = []
+
+        def fake_sync(account, portfolio, full_sync, to_date, progress_callback, **kwargs):
+            calls.append(portfolio.broker_portfolio_id)
+            return TransactionSyncResult(
+                success=True,
+                transactions_synced=2 if portfolio == self.first else 1,
+            )
+
+        with patch(
+            "trading_accounts.broker_service._sync_boursedirect_transactions",
+            side_effect=fake_sync,
+        ):
+            result = sync_transactions(self.account, full_sync=True)
+
+        self.assertTrue(result.success, result.error_message)
+        self.assertEqual(result.transactions_synced, 3)
+        self.assertEqual(calls, [self.first.broker_portfolio_id, self.second.broker_portfolio_id])
+
+
+class BourseDirectAccountHistoryTransactionSyncTests(TransactionTestCase):
+    """Bourse Direct account-history buys/sells are stored as transactions."""
+
+    def setUp(self):
+        self.user = User.objects.create_user("bd-history", password="password")
+        self.account = TradingAccount.objects.create(
+            user=self.user,
+            name="Bourse Direct history",
+            platform="BOURSE_DIRECT",
+            broker_username="trader@example.com",
+        )
+        self.portfolio = TradingPortfolio.objects.create(
+            account=self.account,
+            broker_portfolio_id="508TI00012345678EUR",
+            name="PEA",
+        )
+
+    def test_persist_account_history_trade(self):
+        from boursedirect_api import AccountHistoryKind, AccountHistoryMovement
+        from trading_accounts.broker_service import (
+            _persist_boursedirect_account_history_trades,
+        )
+
+        movement = AccountHistoryMovement(
+            portfolio_id=self.portfolio.broker_portfolio_id,
+            broker_movement_id="bd-history:trade",
+            operation_date=date(2026, 10, 26),
+            assignment_date=date(2026, 10, 26),
+            label="SOITEC",
+            operation="ACHAT COMPTANT",
+            instrument_id="E:SOI",
+            quantity=Decimal("3"),
+            price=Decimal("111.85"),
+            amount=Decimal("-336.54"),
+            kind=AccountHistoryKind.TRADE,
+            raw=("26/10/2026", "26/10/2026", "SOITEC", "ACHAT COMPTANT", "3", "111,85 €", "-336,54 €"),
+        )
+
+        count = _persist_boursedirect_account_history_trades(
+            self.portfolio,
+            [movement],
+        )
+
+        self.assertEqual(count, 1)
+        stored = TradingTransaction.objects.get(portfolio=self.portfolio)
+        self.assertEqual(stored.side, TradingTransaction.Side.BUY)
+        self.assertEqual(stored.kind, TradingTransaction.Kind.BUY)
+        self.assertEqual(stored.broker_instrument_id, "E:SOI")
+        self.assertEqual(stored.quantity, Decimal("3.00000000"))
+        self.assertEqual(stored.price, Decimal("111.85000000"))
+
+
 class BourseDirectCashSyncTests(TransactionTestCase):
     """Aggregate cash balance sync against a mocked client (never network)."""
 
@@ -4219,6 +4319,7 @@ class BourseDirectCashSyncTests(TransactionTestCase):
         client.__aexit__ = AsyncMock(return_value=None)
         client.login = AsyncMock(return_value={"success": True})
         client.get_balance = AsyncMock(return_value=balance)
+        client.get_cash_movements = AsyncMock(return_value=[])
         return client
 
     def test_cash_balance_is_stored_under_the_derived_currency(self):
@@ -4246,6 +4347,53 @@ class BourseDirectCashSyncTests(TransactionTestCase):
                 }
             },
         )
+
+    def test_account_history_cash_movements_are_persisted_without_trades(self):
+        from boursedirect_api import AccountHistoryKind, AccountHistoryMovement
+        from trading_accounts.broker_service import sync_boursedirect_cash
+
+        balance = MagicMock()
+        balance.cash_valuation = 1234.56
+        movement = AccountHistoryMovement(
+            portfolio_id=self.portfolio.broker_portfolio_id,
+            broker_movement_id="bd-history:test",
+            operation_date=date(2026, 12, 11),
+            assignment_date=date(2026, 12, 12),
+            label="AM.MSCI ETF",
+            operation="COUPONS",
+            instrument_id="",
+            quantity=None,
+            price=None,
+            amount=Decimal("1.64"),
+            kind=AccountHistoryKind.DIVIDEND,
+            raw=("11/12/2026", "12/12/2026", "AM.MSCI ETF", "COUPONS", "--", "--", "1,64 €"),
+        )
+        trade = AccountHistoryMovement(
+            portfolio_id=self.portfolio.broker_portfolio_id,
+            broker_movement_id="bd-history:trade",
+            operation_date=date(2026, 10, 20),
+            assignment_date=date(2026, 10, 20),
+            label="COCA-COLA",
+            operation="VENTE ETRANGER",
+            instrument_id="COKE",
+            quantity=Decimal("-8"),
+            price=Decimal("188.9357"),
+            amount=Decimal("1502.98"),
+            kind=AccountHistoryKind.TRADE,
+            raw=("20/10/2026", "20/10/2026", "COCA-COLA", "VENTE ETRANGER", "-8", "188,9357 €", "1 502,98 €"),
+        )
+        client = self.make_client(balance)
+        client.get_cash_movements.return_value = [movement, trade]
+
+        with patch("boursedirect_api.BourseDirectClient", return_value=client):
+            result = sync_boursedirect_cash(self.account)
+
+        self.assertTrue(result.success, result.error_message)
+        stored = CashMovementRecord.objects.get(portfolio=self.portfolio)
+        self.assertEqual(stored.broker_movement_id, "bd-history:test")
+        self.assertEqual(stored.kind, CashMovementRecord.Kind.DIVIDEND)
+        self.assertEqual(stored.amount, Decimal("1.64000000"))
+        self.assertIn("affectation 12/12/2026", stored.description)
 
     def test_currency_falls_back_to_total_when_suffix_is_not_a_currency(self):
         from trading_accounts.broker_service import sync_boursedirect_cash
@@ -4907,6 +5055,7 @@ class BourseDirectTransactionSyncTests(TransactionTestCase):
         client.__aexit__ = AsyncMock(return_value=None)
         client.login = AsyncMock(return_value={"success": True})
         client.list_transactions = AsyncMock(return_value=orders)
+        client.get_cash_movements = AsyncMock(return_value=[])
         return client
 
     def test_full_sync_persists_one_transaction_per_trade(self):

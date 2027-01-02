@@ -12,7 +12,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -1040,6 +1040,7 @@ def sync_transactions(
                 "en charge la synchronisation des transactions."
             ),
         )
+    requested_portfolio = portfolio
     portfolio = portfolio or account.portfolios.filter(is_active=True).first()
     if portfolio is None:
         return TransactionSyncResult(
@@ -1054,15 +1055,35 @@ def sync_transactions(
     if account.platform == SupportedPlatform.ETORO.code:
         return _sync_etoro_transactions(account, portfolio, full_sync, to_date, progress_callback)
     if account.platform == SupportedPlatform.BOURSE_DIRECT.code:
-        return _sync_boursedirect_transactions(
-            account,
-            portfolio,
-            full_sync,
-            to_date,
-            progress_callback,
-            challenge_state=challenge_state,
-            code=code,
-            method=method,
+        portfolios = (
+            [requested_portfolio]
+            if requested_portfolio is not None
+            else list(account.portfolios.filter(is_active=True).order_by("pk"))
+        )
+        if not portfolios:
+            return TransactionSyncResult(
+                success=False,
+                error_message="Aucun portefeuille actif trouvé pour ce compte.",
+            )
+
+        total_synced = 0
+        for broker_portfolio in portfolios:
+            result = _sync_boursedirect_transactions(
+                account,
+                broker_portfolio,
+                full_sync,
+                to_date,
+                progress_callback,
+                challenge_state=challenge_state,
+                code=code,
+                method=method,
+            )
+            if not result.success:
+                return result
+            total_synced += result.transactions_synced
+        return TransactionSyncResult(
+            success=True,
+            transactions_synced=total_synced,
         )
     if full_sync:
         from_date = date(1970, 1, 1)
@@ -1797,15 +1818,15 @@ async def _async_fetch_boursedirect_transactions(
     challenge_state: dict[str, Any] | None = None,
     code: str | None = None,
     method: str = "totp",
-) -> tuple[list[Any] | None, TransactionSyncResult]:
-    """Login to Bourse Direct and fetch the executions of one portfolio.
+) -> tuple[list[Any] | None, list[Any], TransactionSyncResult]:
+    """Fetch WebSocket executions and HTML account-history operations.
 
-    The connector filters orders client-side by trade date, so the window
-    is forwarded to ``list_transactions``.
+    The account-history rows are the reliable source for older buy/sell
+    executions; the WebSocket remains useful for live order updates.
 
     Returns:
-        An ``(orders, result)`` tuple. ``orders`` is None when the fetch
-        failed; ``result`` then carries the error or the 2FA challenge.
+        An ``(orders, history, result)`` tuple. ``orders`` is None when the
+        fetch failed; ``result`` then carries the error or the 2FA challenge.
     """
     from boursedirect_api import BourseDirectClient
     from boursedirect_api.exceptions import BourseDirectError
@@ -1823,7 +1844,7 @@ async def _async_fetch_boursedirect_transactions(
                     if _is_boursedirect_domain(cookie.get("domain"))
                 ]
                 if not cookies:
-                    return None, TransactionSyncResult(
+                    return None, [], TransactionSyncResult(
                         success=False,
                         error_message=(
                             "Session Bourse Direct invalide : aucun cookie "
@@ -1875,7 +1896,7 @@ async def _async_fetch_boursedirect_transactions(
                         }
                         for cookie in client.session.cookies.jar
                     ]
-                    return None, TransactionSyncResult(
+                    return None, [], TransactionSyncResult(
                         success=False,
                         login_result=LoginResult(
                             success=False,
@@ -1892,9 +1913,14 @@ async def _async_fetch_boursedirect_transactions(
                 from_date=from_date,
                 to_date=to_date,
             )
-            return orders, TransactionSyncResult(success=True)
+            history = await client.get_cash_movements(
+                portfolio.broker_portfolio_id,
+                from_date=from_date,
+                to_date=to_date,
+            )
+            return orders, history, TransactionSyncResult(success=True)
     except BourseDirectError as exc:
-        return None, TransactionSyncResult(
+        return None, [], TransactionSyncResult(
             success=False,
             login_result=(
                 LoginResult(
@@ -1915,7 +1941,7 @@ async def _async_fetch_boursedirect_transactions(
         )
     except Exception as exc:  # noqa: BLE001 - broker/network failures are shown in UI
         logger.exception("Bourse Direct transaction sync failed")
-        return None, TransactionSyncResult(
+        return None, [], TransactionSyncResult(
             success=False, error_message=f"Erreur Bourse Direct : {exc}"
         )
 
@@ -2002,6 +2028,92 @@ def _persist_boursedirect_transactions(
     return synced_count
 
 
+def _persist_boursedirect_account_history_trades(
+    portfolio: TradingPortfolio,
+    movements: list[Any],
+) -> int:
+    """Persist buy/sell rows from Bourse Direct's account-history HTML."""
+
+    synced_count = 0
+    with transaction.atomic():
+        for movement in movements:
+            kind_value = getattr(getattr(movement, "kind", None), "value", None)
+            kind_value = str(kind_value or getattr(movement, "kind", ""))
+            if kind_value != "TRADE":
+                continue
+
+            operation = str(getattr(movement, "operation", "") or "").upper()
+            side = (
+                TradingTransaction.Side.BUY
+                if operation.startswith("ACHAT")
+                else TradingTransaction.Side.SELL
+                if operation.startswith("VENTE")
+                else TradingTransaction.Side.OTHER
+            )
+            if side == TradingTransaction.Side.OTHER:
+                continue
+
+            quantity = getattr(movement, "quantity", None)
+            price = getattr(movement, "price", None)
+            operation_date = getattr(movement, "operation_date", None)
+            if quantity is None or price is None or not isinstance(operation_date, date):
+                continue
+
+            quantity = abs(Decimal(str(quantity)))
+            price = Decimal(str(price))
+            instrument_id = str(getattr(movement, "instrument_id", "") or "")[:100]
+            if not instrument_id:
+                instrument_id = str(getattr(movement, "broker_movement_id", "") or "")[:100]
+
+            timestamp = timezone.make_aware(
+                datetime.combine(operation_date, datetime.min.time()),
+                timezone.get_current_timezone(),
+            )
+            duplicate = TradingTransaction.objects.filter(
+                portfolio=portfolio,
+                timestamp__date=operation_date,
+                broker_instrument_id=instrument_id,
+                side=side,
+                quantity=quantity,
+                price=price,
+            ).exists()
+            if duplicate:
+                continue
+
+            TradingTransaction.objects.update_or_create(
+                portfolio=portfolio,
+                broker_transaction_id=str(movement.broker_movement_id),
+                defaults={
+                    "timestamp": timestamp,
+                    "broker_instrument_id": instrument_id,
+                    "side": side,
+                    "kind": (
+                        TradingTransaction.Kind.BUY
+                        if side == TradingTransaction.Side.BUY
+                        else TradingTransaction.Kind.SELL
+                    ),
+                    "quantity": quantity,
+                    "price": price,
+                    "currency": "EUR",
+                },
+            )
+            BrokerInstrument.objects.update_or_create(
+                platform=portfolio.account.platform,
+                broker_instrument_id=instrument_id,
+                defaults={
+                    "name": str(getattr(movement, "label", "") or "")[:255],
+                    "ticker": instrument_id[:50],
+                    "isin": "",
+                    "currency": "EUR",
+                    "market_name": "",
+                    "market_mic": "",
+                    "market_country": "",
+                },
+            )
+            synced_count += 1
+    return synced_count
+
+
 def _upsert_boursedirect_instrument(
     platform: str, order: Any, broker_instrument_id: str
 ) -> None:
@@ -2065,7 +2177,7 @@ def _sync_boursedirect_transactions(
 
     if progress_callback:
         progress_callback("download", 0, 0, 0)
-    orders, result = asyncio.run(
+    orders, history, result = asyncio.run(
         _async_fetch_boursedirect_transactions(
             account,
             portfolio,
@@ -2091,6 +2203,11 @@ def _sync_boursedirect_transactions(
             else None
         ),
     )
+    history_count = _persist_boursedirect_account_history_trades(
+        portfolio,
+        history,
+    )
+    synced_count += history_count
     if progress_callback:
         progress_callback("instruments", 100, synced_count, synced_count)
     return TransactionSyncResult(success=True, transactions_synced=synced_count)
@@ -2702,11 +2819,11 @@ async def _async_fetch_boursedirect_balance(
     challenge_state: dict[str, Any] | None = None,
     code: str | None = None,
     method: str = "totp",
-) -> tuple[Any, SyncResult]:
-    """Login to Bourse Direct and fetch the aggregate balance of a portfolio.
+) -> tuple[Any, list[Any], SyncResult]:
+    """Login to Bourse Direct and fetch balance and account history.
 
     Returns:
-        A ``(balance, result)`` tuple. ``balance`` is None when the fetch
+        A ``(balance, movements, result)`` tuple. ``balance`` is None when the fetch
         failed; ``result`` then carries the error or the 2FA challenge.
     """
     from boursedirect_api import BourseDirectClient
@@ -2725,7 +2842,7 @@ async def _async_fetch_boursedirect_balance(
                     if _is_boursedirect_domain(cookie.get("domain"))
                 ]
                 if not cookies:
-                    return None, SyncResult(
+                    return None, [], SyncResult(
                         success=False,
                         error_message=(
                             "Session Bourse Direct invalide : aucun cookie "
@@ -2777,7 +2894,7 @@ async def _async_fetch_boursedirect_balance(
                         }
                         for cookie in client.session.cookies.jar
                     ]
-                    return None, SyncResult(
+                    return None, [], SyncResult(
                         success=False,
                         login_result=LoginResult(
                             success=False,
@@ -2791,15 +2908,18 @@ async def _async_fetch_boursedirect_balance(
             await _persist_boursedirect_session(client, account)
             balance = await client.get_balance(portfolio.broker_portfolio_id)
             if balance is None:
-                return None, SyncResult(
+                return None, [], SyncResult(
                     success=False,
                     error_message=(
                         "Le broker n'a renvoyé aucun solde pour ce portefeuille."
                     ),
                 )
-            return balance, SyncResult(success=True)
+            movements = await client.get_cash_movements(
+                portfolio.broker_portfolio_id
+            )
+            return balance, movements, SyncResult(success=True)
     except BourseDirectError as exc:
-        return None, SyncResult(
+        return None, [], SyncResult(
             success=False,
             login_result=(
                 LoginResult(
@@ -2820,9 +2940,70 @@ async def _async_fetch_boursedirect_balance(
         )
     except Exception as exc:  # noqa: BLE001 - broker/network failures are shown in UI
         logger.exception("Bourse Direct balance fetch failed")
-        return None, SyncResult(
+        return None, [], SyncResult(
             success=False, error_message=f"Erreur Bourse Direct : {exc}"
         )
+
+
+def _persist_boursedirect_cash_movements(
+    portfolio: TradingPortfolio,
+    movements: list[Any],
+    base_currency: str,
+) -> int:
+    """Persist Bourse Direct account-history rows into the cash ledger."""
+
+    kind_map = {
+        "DIVIDEND": CashMovementRecord.Kind.DIVIDEND,
+        "DIVIDEND_TAX": CashMovementRecord.Kind.DIVIDEND_TAX,
+        "CASHIN": CashMovementRecord.Kind.CASHIN,
+        "CASHOUT": CashMovementRecord.Kind.CASHOUT,
+        "FEE": CashMovementRecord.Kind.FEE,
+        "INTEREST": CashMovementRecord.Kind.INTEREST,
+        "FX": CashMovementRecord.Kind.FX,
+        "UNKNOWN": CashMovementRecord.Kind.UNKNOWN,
+    }
+    synced_count = 0
+    with transaction.atomic():
+        for movement in movements:
+            kind_value = getattr(getattr(movement, "kind", None), "value", None)
+            kind_value = str(kind_value or getattr(movement, "kind", "UNKNOWN"))
+            if kind_value == "TRADE":
+                continue
+            record_kind = kind_map.get(kind_value, CashMovementRecord.Kind.UNKNOWN)
+            amount = getattr(movement, "amount", None)
+            if amount is None:
+                continue
+            operation_date = getattr(movement, "operation_date", None)
+            if not isinstance(operation_date, date):
+                continue
+            timestamp = timezone.make_aware(
+                datetime.combine(operation_date, datetime.min.time()),
+                timezone.get_current_timezone(),
+            )
+            assignment_date = getattr(movement, "assignment_date", None)
+            label = str(getattr(movement, "label", "") or "")
+            operation = str(getattr(movement, "operation", "") or "")
+            description_parts = [part for part in (label, operation) if part]
+            if isinstance(assignment_date, date) and assignment_date != operation_date:
+                description_parts.append(
+                    f"affectation {assignment_date.strftime('%d/%m/%Y')}"
+                )
+            defaults = {
+                "timestamp": timestamp,
+                "kind": record_kind,
+                "description": " | ".join(description_parts)[:500],
+                "currency": base_currency,
+                "amount": Decimal(str(amount)),
+                "amount_in_base": Decimal(str(amount)),
+                "base_currency": base_currency,
+            }
+            CashMovementRecord.objects.update_or_create(
+                portfolio=portfolio,
+                broker_movement_id=str(movement.broker_movement_id),
+                defaults=defaults,
+            )
+            synced_count += 1
+    return synced_count
 
 
 def sync_boursedirect_cash(
@@ -2834,14 +3015,12 @@ def sync_boursedirect_cash(
     code: str | None = None,
     method: str = "totp",
 ) -> SyncResult:
-    """Store the aggregate cash balance reported by Bourse Direct.
+    """Store Bourse Direct balance and visible account-history movements.
 
-    Bourse Direct exposes a single aggregate balance (no per-currency
-    breakdown and no per-movement cash flows), so only the cash valuation
-    is stored, under the currency derived from the portfolio id suffix
-    (or ``TOTAL`` when it cannot be derived). Per-movement cash records
-    (like Degiro's) are intentionally not created: the broker provides no
-    such endpoint.
+    The legacy account-history page supplies operations for the broker's
+    visible window (currently expected to cover about 23 months). Trading
+    rows are excluded from the cash ledger. The aggregate balance is still
+    stored under the currency derived from the portfolio id suffix.
 
     Args:
         account: Broker account whose credentials are used to authenticate.
@@ -2875,7 +3054,7 @@ def sync_boursedirect_cash(
 
     if progress_callback:
         progress_callback("cash", 0, 0, 0)
-    balance, result = asyncio.run(
+    balance, movements, result = asyncio.run(
         _async_fetch_boursedirect_balance(
             account,
             portfolio,
@@ -2886,8 +3065,15 @@ def sync_boursedirect_cash(
     )
     if balance is None:
         return result
-    cash_valuation = balance.cash_valuation
+
     currency = _derive_boursedirect_currency(portfolio.broker_portfolio_id)
+    base_currency = currency if currency != "TOTAL" else "EUR"
+    _persist_boursedirect_cash_movements(
+        portfolio,
+        movements,
+        base_currency,
+    )
+    cash_valuation = balance.cash_valuation
     account.cash_balances = {
         currency: {
             "total": float(cash_valuation) if cash_valuation is not None else None,
