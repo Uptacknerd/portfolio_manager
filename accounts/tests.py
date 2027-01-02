@@ -101,6 +101,29 @@ class AuthenticationViewTests(TestCase):
         self.assertTemplateUsed(response, "accounts/dashboard.html")
         self.assertContains(response, "Bienvenue, portfolio-user!")
 
+    def test_dashboard_hides_admin_link_for_non_staff_user(self):
+        self.client.force_login(self.user)
+
+        response = self.client.get(reverse("dashboard"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, reverse("admin:index"))
+        self.assertNotContains(response, "Admin Django")
+
+    def test_dashboard_shows_admin_link_for_staff_user(self):
+        staff_user = get_user_model().objects.create_user(
+            username="staff-user",
+            password="secure-staff-password",
+            is_staff=True,
+        )
+        self.client.force_login(staff_user)
+
+        response = self.client.get(reverse("dashboard"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, reverse("admin:index"))
+        self.assertContains(response, "Admin Django")
+
     def test_logout_clears_session_and_redirects_to_login(self):
         self.client.force_login(self.user)
 
