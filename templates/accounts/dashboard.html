@@ -22,9 +22,11 @@
                 <a href="{% url 'trading_accounts:account_list' %}" class="section-btn">
                     Comptes de Trading
                 </a>
+                {% if user.is_staff %}
                 <a href="{% url 'admin:index' %}" class="section-btn">
                     Admin Django
                 </a>
+                {% endif %}
             </div>
         </div>
 
