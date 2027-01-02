@@ -364,12 +364,27 @@ class AllPositionsView(LoginRequiredMixin, ListView):
                 self.request.user.trading_accounts.all().order_by('name')
             )
         for account in accounts:
-            for currency, balance in (account.cash_balances or {}).items():
-                groups['cash'].append({
-                    'account': account, 'currency': currency,
-                    'amount': balance.get('total'),
-                    'snapshot_at': account.portfolio_snapshot_at,
-                })
+            portfolio_balances = account.portfolios.exclude(cash_balances={})
+            if portfolio is not None:
+                portfolio_balances = portfolio_balances.filter(pk=portfolio.pk)
+            for broker_portfolio in portfolio_balances:
+                for currency, balance in (broker_portfolio.cash_balances or {}).items():
+                    groups['cash'].append({
+                        'account': account,
+                        'portfolio': broker_portfolio,
+                        'currency': currency,
+                        'amount': balance.get('total'),
+                        'snapshot_at': broker_portfolio.last_sync_at,
+                    })
+            if not portfolio_balances.exists():
+                for currency, balance in (account.cash_balances or {}).items():
+                    groups['cash'].append({
+                        'account': account,
+                        'portfolio': None,
+                        'currency': currency,
+                        'amount': balance.get('total'),
+                        'snapshot_at': account.portfolio_snapshot_at,
+                    })
         for position in context['positions']:
             text = f'{position.name} {position.ticker} {position.market}'.lower()
             if any(word in text for word in ('bitcoin', 'ethereum', 'crypto', 'btc', 'eth')):

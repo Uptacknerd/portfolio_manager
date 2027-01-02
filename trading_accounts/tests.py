@@ -4140,6 +4140,125 @@ class BourseDirectPipelineWorkerTests(TransactionTestCase):
         cash.assert_not_called()
 
 
+class BourseDirectAsyncWindowTests(TransactionTestCase):
+    """Async Bourse Direct fetching does not perform ORM queries."""
+
+    def test_sync_windows_are_computed_before_async_fetch(self):
+        from trading_accounts.broker_service import sync_boursedirect_account
+
+        account = TradingAccount.objects.create(
+            user=User.objects.create_user("bd-windows", password="password"),
+            name="Bourse Direct windows",
+            platform="BOURSE_DIRECT",
+        )
+        portfolio = TradingPortfolio.objects.create(
+            account=account,
+            broker_portfolio_id="508TI00012345678EUR",
+            name="PEA",
+            is_active=True,
+        )
+
+        captured = {}
+
+        async def fake_fetch(account_arg, portfolios, sync_windows, to_date, **kwargs):
+            captured["portfolios"] = portfolios
+            captured["sync_windows"] = sync_windows
+            return [], BourseDirectAccountSyncResult(success=True)
+
+        with patch(
+            "trading_accounts.broker_service._async_fetch_boursedirect_account_data",
+            side_effect=fake_fetch,
+        ):
+            result = sync_boursedirect_account(account, full_sync=True)
+
+        self.assertTrue(result.success, result.error_message)
+        self.assertEqual(captured["portfolios"], [portfolio])
+        self.assertEqual(captured["sync_windows"], {portfolio.pk: date(1970, 1, 1)})
+
+
+class PortfolioCashDisplayTests(TestCase):
+    """The cash view renders each portfolio as a separate cash line."""
+
+    def test_cash_view_uses_portfolio_balances(self):
+        user = User.objects.create_user("bd-cash-display", password="password")
+        account = TradingAccount.objects.create(
+            user=user,
+            name="Bourse Direct",
+            platform="BOURSE_DIRECT",
+        )
+        first = TradingPortfolio.objects.create(
+            account=account,
+            broker_portfolio_id="508TI00012345678EUR",
+            name="PEA",
+            cash_balances={"EUR": {"total": 100.0}},
+        )
+        second = TradingPortfolio.objects.create(
+            account=account,
+            broker_portfolio_id="508TI00087654321EUR",
+            name="CTO",
+            cash_balances={"EUR": {"total": 250.0}},
+        )
+
+        user.is_staff = True
+        user.is_superuser = True
+        user.save(update_fields=["is_staff", "is_superuser"])
+        self.client.force_login(user)
+        response = self.client.get(reverse("trading_accounts:position_list"))
+
+        self.assertContains(response, first.name)
+        self.assertContains(response, second.name)
+        self.assertContains(response, "100.00")
+        self.assertContains(response, "250.00")
+
+
+class PortfolioCashBalanceTests(TransactionTestCase):
+    """Cash balances are stored and displayed per Bourse Direct portfolio."""
+
+    def setUp(self):
+        self.user = User.objects.create_user("bd-cash-per-portfolio", password="password")
+        self.account = TradingAccount.objects.create(
+            user=self.user,
+            name="Bourse Direct",
+            platform="BOURSE_DIRECT",
+        )
+        self.first = TradingPortfolio.objects.create(
+            account=self.account,
+            broker_portfolio_id="508TI00012345678EUR",
+            name="PEA",
+        )
+        self.second = TradingPortfolio.objects.create(
+            account=self.account,
+            broker_portfolio_id="508TI00087654321EUR",
+            name="CTO",
+        )
+
+    def test_cash_balances_are_distinct_by_portfolio(self):
+        from trading_accounts.broker_service import sync_boursedirect_cash
+
+        balance_by_portfolio = {
+            self.first.broker_portfolio_id: SimpleNamespace(cash_valuation=100.0),
+            self.second.broker_portfolio_id: SimpleNamespace(cash_valuation=250.0),
+        }
+
+        async def fake_fetch(account, portfolio, **kwargs):
+            balance = balance_by_portfolio[portfolio.broker_portfolio_id]
+            return balance, [], SyncResult(success=True)
+
+        with patch(
+            "trading_accounts.broker_service._async_fetch_boursedirect_balance",
+            side_effect=fake_fetch,
+        ):
+            first_result = sync_boursedirect_cash(self.account, portfolio=self.first)
+            second_result = sync_boursedirect_cash(self.account, portfolio=self.second)
+
+        self.assertTrue(first_result.success)
+        self.assertTrue(second_result.success)
+        self.first.refresh_from_db()
+        self.second.refresh_from_db()
+        self.assertEqual(self.first.cash_balances["EUR"]["total"], 100.0)
+        self.assertEqual(self.second.cash_balances["EUR"]["total"], 250.0)
+
+
 class BourseDirectUnifiedAccountSyncTests(TransactionTestCase):
     """Unified Bourse Direct sync persists one account snapshot per portfolio."""
 

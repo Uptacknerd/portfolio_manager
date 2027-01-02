@@ -94,7 +94,7 @@
     <section class="position-group">
       <h2 style="margin-bottom:12px">{% if key == 'cash' %}Liquidités{% elif key == 'stock' %}Actions{% elif key == 'forex' %}Forex{% else %}Crypto{% endif %} <small>({{ title|length }})</small></h2>
       {% if title %}
-      {% if key == 'cash' %}<ul class="cash-list">{% for cash in title %}<li>{{ cash.account.name }} — {{ cash.amount_display }} {{ cash.currency }}{% if cash.snapshot_at %} <small>(au {{ cash.snapshot_at|date:'d/m/Y H:i' }})</small>{% endif %}</li>{% endfor %}</ul>{% else %}
+      {% if key == 'cash' %}<ul class="cash-list">{% for cash in title %}<li>{{ cash.account.name }}{% if cash.portfolio %} / {{ cash.portfolio.name }}{% endif %} — {{ cash.amount_display }} {{ cash.currency }}{% if cash.snapshot_at %} <small>(au {{ cash.snapshot_at|date:'d/m/Y H:i' }})</small>{% endif %}</li>{% endfor %}</ul>{% else %}
       <div style="overflow-x:auto"><table class="position-table"{% if key == 'stock' %} data-sortable="true"{% endif %}>
         <thead><tr>
           {% if key == 'stock' %}

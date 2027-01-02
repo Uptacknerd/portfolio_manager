@@ -3021,7 +3021,7 @@ def _persist_boursedirect_cash_movements(
 async def _async_fetch_boursedirect_account_data(
     account: TradingAccount,
     portfolios: list[TradingPortfolio],
-    full_sync: bool,
+    sync_windows: dict[int, date],
     to_date: date,
     *,
     challenge_state: dict[str, Any] | None = None,
@@ -3109,20 +3109,7 @@ async def _async_fetch_boursedirect_account_data(
             await _persist_boursedirect_session(client, account)
             data: list[tuple[TradingPortfolio, Any, list[Any]]] = []
             for portfolio in portfolios:
-                from_date = date(1970, 1, 1)
-                if not full_sync:
-                    latest_trade = TradingTransaction.objects.filter(
-                        portfolio=portfolio
-                    ).aggregate(latest=Max("timestamp"))["latest"]
-                    latest_cash = CashMovementRecord.objects.filter(
-                        portfolio=portfolio
-                    ).aggregate(latest=Max("timestamp"))["latest"]
-                    latest = max(
-                        (stamp for stamp in (latest_trade, latest_cash) if stamp),
-                        default=None,
-                    )
-                    if latest is not None:
-                        from_date = latest.date()
+                from_date = sync_windows.get(portfolio.pk, date(1970, 1, 1))
 
                 snapshot = await client.collect_portfolio_snapshot(
                     portfolio.broker_portfolio_id,
@@ -3186,11 +3173,28 @@ def sync_boursedirect_account(
         )
 
     to_date = to_date or timezone.localdate()
+    sync_windows: dict[int, date] = {}
+    for portfolio in portfolios:
+        if full_sync:
+            sync_windows[portfolio.pk] = date(1970, 1, 1)
+            continue
+        latest_trade = TradingTransaction.objects.filter(
+            portfolio=portfolio
+        ).aggregate(latest=Max("timestamp"))["latest"]
+        latest_cash = CashMovementRecord.objects.filter(
+            portfolio=portfolio
+        ).aggregate(latest=Max("timestamp"))["latest"]
+        latest = max(
+            (stamp for stamp in (latest_trade, latest_cash) if stamp),
+            default=None,
+        )
+        sync_windows[portfolio.pk] = latest.date() if latest else date(1970, 1, 1)
+
     data, result = asyncio.run(
         _async_fetch_boursedirect_account_data(
             account,
             portfolios,
-            full_sync,
+            sync_windows,
             to_date,
             challenge_state=challenge_state,
             code=code,
@@ -3219,16 +3223,18 @@ def sync_boursedirect_account(
         )
 
         balance = snapshot.balance
+        portfolio_cash_balances: dict[str, dict[str, Any]] = {}
         if balance is not None:
             currency = _derive_boursedirect_currency(portfolio.broker_portfolio_id)
             cash_valuation = balance.cash_valuation
-            cash_balances[currency] = {
+            portfolio_cash_balances[currency] = {
                 "total": float(cash_valuation) if cash_valuation is not None else None,
                 "flatex_cash": (
                     float(cash_valuation) if cash_valuation is not None else None
                 ),
                 "unsettled_cash": None,
             }
+            cash_balances[currency] = portfolio_cash_balances[currency]
 
         base_currency = _derive_boursedirect_currency(portfolio.broker_portfolio_id)
         _persist_boursedirect_cash_movements(
@@ -3236,8 +3242,9 @@ def sync_boursedirect_account(
             history,
             base_currency if base_currency != "TOTAL" else "EUR",
         )
+        portfolio.cash_balances = portfolio_cash_balances
         portfolio.last_sync_at = snapshot_at
-        portfolio.save(update_fields=["last_sync_at", "updated_at"])
+        portfolio.save(update_fields=["cash_balances", "last_sync_at", "updated_at"])
 
     account.cash_balances = cash_balances
     account.portfolio_snapshot_at = snapshot_at
@@ -3329,7 +3336,7 @@ def sync_boursedirect_cash(
         base_currency,
     )
     cash_valuation = balance.cash_valuation
-    account.cash_balances = {
+    portfolio.cash_balances = {
         currency: {
             "total": float(cash_valuation) if cash_valuation is not None else None,
             "flatex_cash": (
@@ -3340,9 +3347,9 @@ def sync_boursedirect_cash(
     }
     snapshot_at = timezone.now()
     account.last_sync_at = snapshot_at
-    account.save(
-        update_fields=["last_sync_at", "cash_balances", "updated_at"]
-    )
+    account.cash_balances = portfolio.cash_balances
+    account.save(update_fields=["last_sync_at", "cash_balances", "updated_at"])
+    portfolio.save(update_fields=["cash_balances", "updated_at"])
     if progress_callback:
         progress_callback("cash", 100, 1, 1)
     return SyncResult(success=True)

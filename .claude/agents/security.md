@@ -21,9 +21,9 @@ actionable remediations; do not edit files or perform active exploitation.
 
 ## Review focus
 
-- **Secrets and sensitive data:** broker passwords, API keys, session
-  tokens, and encryption keys must not leak through logs, exceptions,
-  fixtures, templates, output, or persistence. Verify
+- **Secrets and sensitive data:** broker identifiers and passwords, user identity,
+  API keys, session tokens, and encryption keys must not leak through logs,
+  exceptions, fixtures, templates, output, or persistence. Verify
   `trading_accounts/encryption.py` usage: encrypted at rest, decrypted
   only where needed, never rendered or logged.
 - **Authentication and sessions:** review login/logout flows,

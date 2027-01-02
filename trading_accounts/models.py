@@ -181,6 +181,7 @@ class TradingPortfolio(models.Model):
     account_type = models.CharField(max_length=50, blank=True)
     asset_count = models.PositiveIntegerField(default=0)
     is_active = models.BooleanField(default=True)
+    cash_balances = models.JSONField(default=dict, blank=True)
     last_sync_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
