@@ -57,10 +57,6 @@ class TradingAccountAdmin(admin.ModelAdmin):
                 SupportedPlatform.ETORO.code,
                 SupportedPlatform.BOURSE_DIRECT.code,
             )
-            ready = account.has_credentials and (
-                (full_supported or incremental_supported)
-                and (sessionless or account.has_valid_session)
-            )
             full_url = reverse(sync_url_name, args=(account.pk, "full"))
             incremental_url = reverse(sync_url_name, args=(account.pk, "incremental"))
             buttons = format_html(

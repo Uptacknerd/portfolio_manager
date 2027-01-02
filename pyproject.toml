@@ -28,6 +28,10 @@ test = [
 [tool.setuptools.packages.find]
 include = ["accounts*", "portfolio*", "trading_accounts*"]
 
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "DTZ", "RUF012", "SIM117"]
+per-file-ignores = {"**/migrations/*.py" = ["RUF012"], "portfolio/settings.py" = ["E402"], "setup_admin.py" = ["E402"]}
+
 [tool.pytest.ini_options]
 DJANGO_SETTINGS_MODULE = "portfolio.settings"
 python_files = ["tests.py", "test_*.py", "*_tests.py"]

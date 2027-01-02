@@ -856,7 +856,7 @@ class PortfolioCashMovementsViewTests(TestCase):
 
         response = self.client.get(
             reverse("trading_accounts:portfolio_cash_movements", args=[self.portfolio.pk]),
-            {"date_from": date.today().isoformat()},
+            {"date_from": timezone.localdate().isoformat()},
         )
 
         self.assertEqual(len(response.context["cash_movements"]), 1)
@@ -864,7 +864,7 @@ class PortfolioCashMovementsViewTests(TestCase):
 
         response = self.client.get(
             reverse("trading_accounts:portfolio_cash_movements", args=[self.portfolio.pk]),
-            {"date_to": (date.today() - timedelta(days=1)).isoformat()},
+            {"date_to": (timezone.localdate() - timedelta(days=1)).isoformat()},
         )
         self.assertEqual(len(response.context["cash_movements"]), 1)
         self.assertEqual(response.context["cash_movements"][0].broker_movement_id, "cash-old")
@@ -3500,9 +3500,11 @@ class BrokerOrderSyncTests(TransactionTestCase):
             side_effect=BourseDirectError("socket closed")
         )
 
-        with patch("boursedirect_api.BourseDirectClient", return_value=client):
-            with patch("trading_accounts.broker_service.logger.exception"):
-                result = sync_orders(self.account, portfolio=self.portfolio)
+        with (
+            patch("boursedirect_api.BourseDirectClient", return_value=client),
+            patch("trading_accounts.broker_service.logger.exception"),
+        ):
+            result = sync_orders(self.account, portfolio=self.portfolio)
 
         self.assertFalse(result.success)
         self.assertIn("Bourse Direct", result.error_message)
@@ -3733,10 +3735,11 @@ class DegiroOrderSyncTests(TransactionTestCase):
         client.get_open_orders = AsyncMock(
             side_effect=DegiroError("trading service unavailable")
         )
-        with patch("trading_accounts.broker_service._build_client",
-                   return_value=client):
-            with patch("trading_accounts.broker_service.logger.exception"):
-                result = sync_orders(self.account, portfolio=self.portfolio)
+        with (
+            patch("trading_accounts.broker_service._build_client", return_value=client),
+            patch("trading_accounts.broker_service.logger.exception"),
+        ):
+            result = sync_orders(self.account, portfolio=self.portfolio)
 
         self.assertFalse(result.success)
         # The fetch must actually have been attempted (not rejected upfront
@@ -3752,10 +3755,11 @@ class DegiroOrderSyncTests(TransactionTestCase):
         client.get_open_orders = AsyncMock(
             side_effect=httpx.ConnectError("connection refused")
         )
-        with patch("trading_accounts.broker_service._build_client",
-                   return_value=client):
-            with patch("trading_accounts.broker_service.logger.exception"):
-                result = sync_orders(self.account, portfolio=self.portfolio)
+        with (
+            patch("trading_accounts.broker_service._build_client", return_value=client),
+            patch("trading_accounts.broker_service.logger.exception"),
+        ):
+            result = sync_orders(self.account, portfolio=self.portfolio)
 
         self.assertFalse(result.success)
         client.get_open_orders.assert_awaited_once()
@@ -4129,14 +4133,14 @@ class BourseDirectPipelineWorkerTests(TransactionTestCase):
         ), patch.object(
             sync_jobs, "sync_orders"
         ) as orders, patch.object(
-            sync_jobs, "sync_boursedirect_cash"
-        ) as cash:
+            sync_jobs, "sync_boursedirect_account"
+        ) as unified:
             _run_sync_job(job.pk)
 
         job.refresh_from_db()
         self.assertEqual(job.status, TradingAccountSyncJob.Status.SUCCEEDED)
         orders.assert_not_called()
-        cash.assert_not_called()
+        unified.assert_not_called()
 
 
 class BourseDirectAsyncWindowTests(TransactionTestCase):
@@ -4875,9 +4879,11 @@ class BourseDirectPositionsSyncTests(TransactionTestCase):
             side_effect=BourseDirectError("socket closed")
         )
 
-        with patch("boursedirect_api.BourseDirectClient", return_value=client):
-            with patch("trading_accounts.broker_service.logger.exception"):
-                result = sync_positions(self.account, portfolio=self.portfolio)
+        with (
+            patch("boursedirect_api.BourseDirectClient", return_value=client),
+            patch("trading_accounts.broker_service.logger.exception"),
+        ):
+            result = sync_positions(self.account, portfolio=self.portfolio)
 
         self.assertFalse(result.success)
         self.assertIn("Bourse Direct", result.error_message)
@@ -5386,11 +5392,13 @@ class BourseDirectTransactionSyncTests(TransactionTestCase):
             side_effect=BourseDirectError("socket closed")
         )
 
-        with patch("boursedirect_api.BourseDirectClient", return_value=client):
-            with patch("trading_accounts.broker_service.logger.exception"):
-                result = sync_transactions(
-                    self.account, portfolio=self.portfolio, full_sync=True
-                )
+        with (
+            patch("boursedirect_api.BourseDirectClient", return_value=client),
+            patch("trading_accounts.broker_service.logger.exception"),
+        ):
+            result = sync_transactions(
+                self.account, portfolio=self.portfolio, full_sync=True
+            )
 
         self.assertFalse(result.success)
         self.assertIn("Bourse Direct", result.error_message)
@@ -5477,7 +5485,7 @@ class BourseDirect2FAResumeTests(TransactionTestCase):
         job.challenge_state = json.dumps(self.challenge_state())
         job.save()
 
-        response = self.client.post(
+        self.client.post(
             reverse("trading_accounts:sync_job_detail", args=[job.pk]),
             {"totp_code": "123456"},
         )
